@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Frontend dev dependencies (NOTE: backend/static/ IS tracked intentionally for Colab zero-build startup!)
+frontend/node_modules/
+frontend/.vite/
+
+# Runtime & local debug state
+.hub_runtime/
+.env
+*.log
+*.zip

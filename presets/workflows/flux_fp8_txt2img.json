@@ -1,0 +1,88 @@
+{
+  "_hub_meta": {
+    "id": "builtin_flux_fp8",
+    "name": "Flux.1 FP8 极速文生图 (单文件整合版)",
+    "description": "专为 flux1-schnell-fp8 (4步, CFG 1.0) 或 flux1-dev-fp8 (20步, CFG 1.0) 单文件整合包设计的工作流。",
+    "builtin": true
+  },
+  "workflow": {
+    "1": {
+      "inputs": {
+        "ckpt_name": "flux1-schnell-fp8.safetensors"
+      },
+      "class_type": "CheckpointLoaderSimple",
+      "_meta": {
+        "title": "Flux FP8 整合大模型"
+      }
+    },
+    "2": {
+      "inputs": {
+        "text": "A hyper-realistic close-up portrait of an astronaut helmet visor reflecting a vibrant neon cyberpunk city in the rain, intricate reflections, shallow depth of field, shot on 85mm lens",
+        "clip": ["1", 1]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "正向自然语言提示词 (Positive Prompt)"
+      }
+    },
+    "3": {
+      "inputs": {
+        "text": "",
+        "clip": ["1", 1]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "负向提示词 (Flux 建议留空, CFG 保持 1.0)"
+      }
+    },
+    "4": {
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      },
+      "class_type": "EmptySD3LatentImage",
+      "_meta": {
+        "title": "Flux 潜空间画布尺寸"
+      }
+    },
+    "5": {
+      "inputs": {
+        "seed": 88881234,
+        "steps": 4,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": ["1", 0],
+        "positive": ["2", 0],
+        "negative": ["3", 0],
+        "latent_image": ["4", 0]
+      },
+      "class_type": "KSampler",
+      "_meta": {
+        "title": "Flux 采样器 (Schnell 设 4 步 / Dev 设 20 步)"
+      }
+    },
+    "6": {
+      "inputs": {
+        "samples": ["5", 0],
+        "vae": ["1", 2]
+      },
+      "class_type": "VAEDecode",
+      "_meta": {
+        "title": "VAE 解码"
+      }
+    },
+    "7": {
+      "inputs": {
+        "filename_prefix": "ColabHub_Flux",
+        "images": ["6", 0]
+      },
+      "class_type": "SaveImage",
+      "_meta": {
+        "title": "保存输出图像"
+      }
+    }
+  }
+}

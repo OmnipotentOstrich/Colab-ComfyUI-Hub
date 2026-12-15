@@ -1,0 +1,88 @@
+{
+  "_hub_meta": {
+    "id": "builtin_txt2img",
+    "name": "标准文生图 (SD1.5 / SDXL 通用)",
+    "description": "经典文生图基础工作流，适用于任意 SD1.5 或 SDXL Checkpoint 大模型。",
+    "builtin": true
+  },
+  "workflow": {
+    "3": {
+      "inputs": {
+        "seed": 10248888,
+        "steps": 25,
+        "cfg": 7.0,
+        "sampler_name": "dpmpp_2m",
+        "scheduler": "karras",
+        "denoise": 1.0,
+        "model": ["4", 0],
+        "positive": ["6", 0],
+        "negative": ["7", 0],
+        "latent_image": ["5", 0]
+      },
+      "class_type": "KSampler",
+      "_meta": {
+        "title": "KSampler 采样器"
+      }
+    },
+    "4": {
+      "inputs": {
+        "ckpt_name": "dreamshaper_8.safetensors"
+      },
+      "class_type": "CheckpointLoaderSimple",
+      "_meta": {
+        "title": "基础大模型 (Checkpoint)"
+      }
+    },
+    "5": {
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      },
+      "class_type": "EmptyLatentImage",
+      "_meta": {
+        "title": "画布尺寸与张数"
+      }
+    },
+    "6": {
+      "inputs": {
+        "text": "masterpiece, best quality, cinematic lighting, a futuristic glass greenhouse floating in the clouds at golden hour, lush bioluminescent plants, ultra-detailed, 8k",
+        "clip": ["4", 1]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "正向提示词 (Positive Prompt)"
+      }
+    },
+    "7": {
+      "inputs": {
+        "text": "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, watermark, blurry",
+        "clip": ["4", 1]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "负向提示词 (Negative Prompt)"
+      }
+    },
+    "8": {
+      "inputs": {
+        "samples": ["3", 0],
+        "vae": ["4", 2]
+      },
+      "class_type": "VAEDecode",
+      "_meta": {
+        "title": "VAE 解码"
+      }
+    },
+    "9": {
+      "inputs": {
+        "filename_prefix": "ColabHub_Txt2Img",
+        "images": ["8", 0]
+      },
+      "class_type": "SaveImage",
+      "_meta": {
+        "title": "保存输出图像"
+      }
+    }
+  }
+}

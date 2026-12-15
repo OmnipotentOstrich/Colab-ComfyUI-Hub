@@ -1,0 +1,97 @@
+{
+  "_hub_meta": {
+    "id": "builtin_img2img",
+    "name": "标准图生图重绘 (Img2Img)",
+    "description": "上传一张参考底图并设置重绘幅度 (Denoise)，通过提示词进行风格转换或细节细化。",
+    "builtin": true
+  },
+  "workflow": {
+    "1": {
+      "inputs": {
+        "ckpt_name": "dreamshaper_8.safetensors"
+      },
+      "class_type": "CheckpointLoaderSimple",
+      "_meta": {
+        "title": "基础大模型 (Checkpoint)"
+      }
+    },
+    "2": {
+      "inputs": {
+        "image": "example.png",
+        "upload": "image"
+      },
+      "class_type": "LoadImage",
+      "_meta": {
+        "title": "上传输入底图"
+      }
+    },
+    "3": {
+      "inputs": {
+        "pixels": ["2", 0],
+        "vae": ["1", 2]
+      },
+      "class_type": "VAEEncode",
+      "_meta": {
+        "title": "VAE 编码"
+      }
+    },
+    "4": {
+      "inputs": {
+        "text": "masterpiece, best quality, anime illustration style, vibrant colors, soft glowing light, highly detailed",
+        "clip": ["1", 1]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "正向提示词 (Positive Prompt)"
+      }
+    },
+    "5": {
+      "inputs": {
+        "text": "low quality, worst quality, blurry, distorted, ugly, watermark, text",
+        "clip": ["1", 1]
+      },
+      "class_type": "CLIPTextEncode",
+      "_meta": {
+        "title": "负向提示词 (Negative Prompt)"
+      }
+    },
+    "6": {
+      "inputs": {
+        "seed": 420000,
+        "steps": 24,
+        "cfg": 7.0,
+        "sampler_name": "dpmpp_2m",
+        "scheduler": "karras",
+        "denoise": 0.65,
+        "model": ["1", 0],
+        "positive": ["4", 0],
+        "negative": ["5", 0],
+        "latent_image": ["3", 0]
+      },
+      "class_type": "KSampler",
+      "_meta": {
+        "title": "KSampler 采样器 (调节 Denoise 控制重绘幅度)"
+      }
+    },
+    "7": {
+      "inputs": {
+        "samples": ["6", 0],
+        "vae": ["1", 2]
+      },
+      "class_type": "VAEDecode",
+      "_meta": {
+        "title": "VAE 解码"
+      }
+    },
+    "8": {
+      "inputs": {
+        "filename_prefix": "ColabHub_Img2Img",
+        "images": ["7", 0]
+      },
+      "class_type": "SaveImage",
+      "_meta": {
+        "title": "保存输出图像"
+      }
+    }
+  }
+}

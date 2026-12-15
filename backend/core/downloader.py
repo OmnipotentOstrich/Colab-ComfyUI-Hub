@@ -1,0 +1,534 @@
+import json
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
+from backend.core.config import COMFY_DIR, PRESETS_DIR, settings_manager
+from backend.core.storage import MODEL_SUBDIRS, storage_manager
+
+ARIA2_PROGRESS_RE = re.compile(
+    r"\[#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)\((\d+)%\).*?DL:([0-9.]+[A-Za-z]+)(?:\s+ETA:([0-9A-Za-z]+))?\]"
+)
+CONTENT_DISPOSITION_FILENAME_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
+MODEL_EXTENSIONS = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft"}
+
+
+def normalize_download_url(url: str) -> str:
+    """Convert HuggingFace /blob/ webpage URLs to /resolve/ direct file URLs automatically."""
+    cleaned = url.strip()
+    if "huggingface.co/" in cleaned and "/blob/" in cleaned:
+        cleaned = cleaned.replace("/blob/", "/resolve/", 1)
+    return cleaned
+
+
+class DownloadTask:
+    def __init__(
+        self,
+        url: str,
+        subdir: str,
+        filename: Optional[str] = None,
+        target_location: str = "local",
+        title: Optional[str] = None,
+        preset_id: Optional[str] = None,
+    ) -> None:
+        self.id: str = uuid.uuid4().hex[:10]
+        self.url: str = normalize_download_url(url)
+        self.subdir: str = subdir if subdir in MODEL_SUBDIRS else "checkpoints"
+        self.filename: str = (filename or "").strip()
+        self.target_location: str = "gdrive" if (target_location == "gdrive" and settings_manager.gdrive_available) else "local"
+        self.title: str = title or self.filename or self.url.split("/")[-1].split("?")[0] or "模型下载任务"
+        self.preset_id: Optional[str] = preset_id
+
+        self.status: str = "queued"  # queued | downloading | completed | error | cancelled
+        self.progress: float = 0.0
+        self.downloaded_text: str = "0 B"
+        self.total_text: str = "未知"
+        self.speed_text: str = "0 B/s"
+        self.eta_text: str = "--"
+        self.engine: str = "aria2c" if shutil.which("aria2c") else "httpx"
+        self.error: Optional[str] = None
+        self.dest_path: Optional[str] = None
+        self.created_at: float = time.time()
+        self.finished_at: Optional[float] = None
+
+        self._cancel_flag: bool = False
+        self._process: Optional[subprocess.Popen] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "url": self.url,
+            "subdir": self.subdir,
+            "filename": self.filename,
+            "target_location": self.target_location,
+            "preset_id": self.preset_id,
+            "status": self.status,
+            "progress": round(self.progress, 1),
+            "downloaded_text": self.downloaded_text,
+            "total_text": self.total_text,
+            "speed_text": self.speed_text,
+            "eta_text": self.eta_text,
+            "engine": self.engine,
+            "error": self.error,
+            "dest_path": self.dest_path,
+            "created_at": self.created_at,
+            "finished_at": self.finished_at,
+        }
+
+
+class ModelDownloadManager:
+    """aria2c 16-thread downloader (with httpx resume fallback), supporting HF & Civitai tokens and preset catalogs."""
+
+    def __init__(self, max_concurrent: int = 2) -> None:
+        self._lock = threading.RLock()
+        self._tasks: Dict[str, DownloadTask] = {}
+        self._task_order: List[str] = []
+        self._semaphore = threading.Semaphore(max_concurrent)
+
+    def _custom_presets_path(self) -> Path:
+        if settings_manager.gdrive_available:
+            cfg_dir = settings_manager.gdrive_hub_dir / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            return cfg_dir / "custom_models.json"
+        return COMFY_DIR.parent / ".comfy_hub" / "custom_models.json"
+
+    def load_presets(self) -> Dict[str, Any]:
+        base_path = PRESETS_DIR / "models.json"
+        data: Dict[str, Any] = {"categories": [], "models": []}
+        if base_path.exists():
+            try:
+                data = json.loads(base_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
+        custom_path = self._custom_presets_path()
+        custom_models: List[Dict[str, Any]] = []
+        if custom_path.exists():
+            try:
+                raw = json.loads(custom_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    custom_models = raw
+            except Exception:
+                pass
+
+        installed_map = {(m["subdir"], m["filename"]): m["location"] for m in self.list_installed_models()}
+        all_models = []
+        for item in [*custom_models, *data.get("models", [])]:
+            entry = dict(item)
+            loc = installed_map.get((entry.get("subdir"), entry.get("filename")))
+            entry["installed"] = loc is not None
+            entry["installed_location"] = loc
+            all_models.append(entry)
+
+        cats = list(data.get("categories", []))
+        if custom_models and not any(c.get("id") == "custom" for c in cats):
+            cats.insert(0, {"id": "custom", "name": "我的自定义收藏"})
+
+        return {"categories": cats, "models": all_models}
+
+    def add_custom_preset(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        custom_path = self._custom_presets_path()
+        existing: List[Dict[str, Any]] = []
+        if custom_path.exists():
+            try:
+                existing = json.loads(custom_path.read_text(encoding="utf-8"))
+            except Exception:
+                existing = []
+
+        new_entry = {
+            "id": f"custom-{uuid.uuid4().hex[:8]}",
+            "name": item["name"].strip(),
+            "category": item.get("category") or "custom",
+            "subdir": item.get("subdir") if item.get("subdir") in MODEL_SUBDIRS else "checkpoints",
+            "filename": (item.get("filename") or "").strip(),
+            "url": normalize_download_url(item["url"]),
+            "size_gb": float(item.get("size_gb") or 0),
+            "vram_recommend": item.get("vram_recommend") or "自定义添加",
+            "requires_auth": bool(item.get("requires_auth", False)),
+            "source": "civitai" if "civitai.com" in item["url"] else "huggingface",
+            "description": item.get("description") or "用户自定义保存的模型预设",
+            "is_custom": True,
+        }
+        existing.insert(0, new_entry)
+        custom_path.parent.mkdir(parents=True, exist_ok=True)
+        custom_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        return new_entry
+
+    def delete_custom_preset(self, preset_id: str) -> bool:
+        custom_path = self._custom_presets_path()
+        if not custom_path.exists():
+            return False
+        try:
+            existing = json.loads(custom_path.read_text(encoding="utf-8"))
+            filtered = [x for x in existing if x.get("id") != preset_id]
+            custom_path.write_text(json.dumps(filtered, ensure_ascii=False, indent=2), encoding="utf-8")
+            return len(filtered) != len(existing)
+        except Exception:
+            return False
+
+    def list_installed_models(self) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        roots: List[Tuple[str, Path]] = [("local", COMFY_DIR / "models")]
+        if settings_manager.gdrive_available:
+            roots.append(("gdrive", settings_manager.gdrive_hub_dir / "models"))
+
+        for location, base_dir in roots:
+            if not base_dir.exists():
+                continue
+            for subdir in MODEL_SUBDIRS:
+                folder = base_dir / subdir
+                if not folder.exists():
+                    continue
+                for fpath in sorted(folder.rglob("*")):
+                    if not fpath.is_file():
+                        continue
+                    if fpath.suffix.lower() not in MODEL_EXTENSIONS:
+                        continue
+                    if Path(str(fpath) + ".aria2").exists():
+                        continue
+                    try:
+                        stat = fpath.stat()
+                        rel_name = str(fpath.relative_to(folder)).replace("\\", "/")
+                        results.append(
+                            {
+                                "subdir": subdir,
+                                "filename": rel_name,
+                                "location": location,
+                                "size_mb": round(stat.st_size / (1024 ** 2), 1),
+                                "size_gb": round(stat.st_size / (1024 ** 3), 2),
+                                "modified_at": stat.st_mtime,
+                                "full_path": str(fpath),
+                            }
+                        )
+                    except OSError:
+                        pass
+        return results
+
+    def delete_installed_model(self, subdir: str, filename: str, location: str) -> bool:
+        if subdir not in MODEL_SUBDIRS:
+            raise ValueError("非法的模型子目录")
+        base = (
+            (settings_manager.gdrive_hub_dir / "models" / subdir)
+            if (location == "gdrive" and settings_manager.gdrive_available)
+            else (COMFY_DIR / "models" / subdir)
+        ).resolve()
+        target = (base / filename).resolve()
+        if not str(target).startswith(str(base)):
+            raise ValueError("非法的模型文件路径")
+        if target.exists() and target.is_file():
+            target.unlink()
+            return True
+        return False
+
+    def copy_model_to_gdrive(self, subdir: str, filename: str) -> Dict[str, Any]:
+        if not settings_manager.gdrive_available:
+            raise RuntimeError("当前未挂载 Google Drive，无法转存至云盘")
+        if subdir not in MODEL_SUBDIRS:
+            raise ValueError("非法的模型子目录")
+        src_base = (COMFY_DIR / "models" / subdir).resolve()
+        src = (src_base / filename).resolve()
+        if not str(src).startswith(str(src_base)) or not src.exists():
+            raise FileNotFoundError("源模型文件不存在")
+
+        dst_base = (settings_manager.gdrive_hub_dir / "models" / subdir).resolve()
+        dst = (dst_base / filename).resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        return {"subdir": subdir, "filename": filename, "gdrive_path": str(dst)}
+
+    def enqueue(
+        self,
+        url: str,
+        subdir: str,
+        filename: Optional[str] = None,
+        target_location: Optional[str] = None,
+        title: Optional[str] = None,
+        preset_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        loc = target_location or settings_manager.get_all().get("default_download_target", "local")
+        task = DownloadTask(
+            url=url,
+            subdir=subdir,
+            filename=filename,
+            target_location=loc,
+            title=title,
+            preset_id=preset_id,
+        )
+        with self._lock:
+            self._tasks[task.id] = task
+            self._task_order.insert(0, task.id)
+
+        threading.Thread(target=self._execute_task, args=(task,), daemon=True).start()
+        return task.to_dict()
+
+    def list_tasks(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [self._tasks[tid].to_dict() for tid in self._task_order if tid in self._tasks]
+
+    def cancel_task(self, task_id: str) -> bool:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return False
+            task._cancel_flag = True
+            if task.status in ("queued", "downloading"):
+                task.status = "cancelled"
+            proc = task._process
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return True
+
+    def clear_finished_tasks(self) -> int:
+        with self._lock:
+            removable = [
+                tid
+                for tid in self._task_order
+                if self._tasks[tid].status in ("completed", "error", "cancelled")
+            ]
+            for tid in removable:
+                self._task_order.remove(tid)
+                self._tasks.pop(tid, None)
+            return len(removable)
+
+    def _prepare_authenticated_download(self, raw_url: str, explicit_filename: str) -> Tuple[str, Dict[str, str], str]:
+        """Resolve auth tokens, pre-resolve Civitai CDN signed redirect & extract true filename."""
+        cfg = settings_manager.get_all()
+        hf_token = (cfg.get("hf_token") or "").strip()
+        civitai_token = (cfg.get("civitai_token") or "").strip()
+        url = normalize_download_url(raw_url)
+        headers: Dict[str, str] = {"User-Agent": "Colab-ComfyUI-Hub/1.0"}
+        resolved_filename = explicit_filename
+
+        # Civitai: attach token query param and pre-resolve 307 redirect so aria2c won't send conflicting headers to S3/R2
+        if "civitai.com" in url:
+            parsed = urllib.parse.urlsplit(url)
+            q = dict(urllib.parse.parse_qsl(parsed.query))
+            if civitai_token and "token" not in q:
+                q["token"] = civitai_token
+            authed_civitai_url = urllib.parse.urlunsplit(
+                (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q), parsed.fragment)
+            )
+            try:
+                with httpx.Client(follow_redirects=False, timeout=15.0) as client:
+                    resp = client.get(authed_civitai_url, headers=headers)
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                        cdn_url = resp.headers["location"]
+                        # Try extracting filename from CDN query string response-content-disposition
+                        cdn_q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(cdn_url).query))
+                        rcd = cdn_q.get("response-content-disposition", "")
+                        if not resolved_filename and rcd:
+                            m = CONTENT_DISPOSITION_FILENAME_RE.search(urllib.parse.unquote(rcd))
+                            if m:
+                                resolved_filename = m.group(1).strip()
+                        url = cdn_url
+                    else:
+                        url = authed_civitai_url
+            except Exception:
+                url = authed_civitai_url
+
+        elif "huggingface.co" in url and hf_token:
+            headers["Authorization"] = f"Bearer {hf_token}"
+
+        if not resolved_filename:
+            path_tail = urllib.parse.unquote(urllib.parse.urlsplit(url).path.split("/")[-1]).strip()
+            if path_tail and "." in path_tail:
+                resolved_filename = path_tail
+            else:
+                resolved_filename = f"model_{int(time.time())}.safetensors"
+
+        # Sanitize filename to prevent path traversal
+        resolved_filename = Path(resolved_filename).name
+        return url, headers, resolved_filename
+
+    def _execute_task(self, task: DownloadTask) -> None:
+        with self._semaphore:
+            if task._cancel_flag:
+                task.status = "cancelled"
+                return
+
+            task.status = "downloading"
+            try:
+                final_url, headers, resolved_name = self._prepare_authenticated_download(task.url, task.filename)
+                task.filename = resolved_name
+                if not task.title or task.title.startswith("http"):
+                    task.title = resolved_name
+
+                dest_dir = storage_manager.get_model_target_dir(task.subdir, task.target_location)
+                dest_file = dest_dir / resolved_name
+                task.dest_path = str(dest_file)
+
+                aria2_bin = shutil.which("aria2c")
+                if aria2_bin:
+                    task.engine = "aria2c"
+                    self._download_with_aria2(aria2_bin, task, final_url, headers, dest_dir, resolved_name)
+                else:
+                    task.engine = "httpx"
+                    self._download_with_httpx(task, final_url, headers, dest_file)
+
+                if task._cancel_flag:
+                    task.status = "cancelled"
+                    return
+
+                task.progress = 100.0
+                task.status = "completed"
+                task.speed_text = "已完成"
+                task.eta_text = "0s"
+                task.finished_at = time.time()
+            except Exception as exc:
+                if task._cancel_flag:
+                    task.status = "cancelled"
+                else:
+                    task.status = "error"
+                    task.error = str(exc)
+                    task.finished_at = time.time()
+
+    def _download_with_aria2(
+        self,
+        aria2_bin: str,
+        task: DownloadTask,
+        url: str,
+        headers: Dict[str, str],
+        dest_dir: Path,
+        filename: str,
+    ) -> None:
+        cmd = [
+            aria2_bin,
+            "--console-log-level=warn",
+            "--summary-interval=1",
+            "--download-result=hide",
+            "-x",
+            "16",
+            "-s",
+            "16",
+            "-k",
+            "1M",
+            "--continue=true",
+            "--auto-file-renaming=false",
+            "--allow-overwrite=true",
+            "-d",
+            str(dest_dir),
+            "-o",
+            filename,
+        ]
+        for hk, hv in headers.items():
+            cmd.append(f"--header={hk}: {hv}")
+        cmd.append(url)
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        task._process = proc
+        assert proc.stdout is not None
+        last_lines: List[str] = []
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            last_lines.append(line)
+            if len(last_lines) > 8:
+                last_lines.pop(0)
+            match = ARIA2_PROGRESS_RE.search(line)
+            if match:
+                task.downloaded_text = match.group(1)
+                task.total_text = match.group(2)
+                task.progress = float(match.group(3))
+                task.speed_text = f"{match.group(4)}/s"
+                task.eta_text = match.group(5) or "--"
+
+        rc = proc.wait()
+        if task._cancel_flag:
+            return
+        if rc != 0:
+            err_tail = " | ".join(last_lines[-2:]) if last_lines else f"aria2c exit code {rc}"
+            raise RuntimeError(f"aria2c 下载失败: {err_tail}")
+
+    def _download_with_httpx(
+        self,
+        task: DownloadTask,
+        url: str,
+        headers: Dict[str, str],
+        dest_file: Path,
+    ) -> None:
+        part_file = Path(str(dest_file) + ".part")
+        existing_bytes = part_file.stat().st_size if part_file.exists() else 0
+        req_headers = dict(headers)
+        if existing_bytes > 0:
+            req_headers["Range"] = f"bytes={existing_bytes}-"
+
+        def _fmt_bytes(num: float) -> str:
+            if num >= 1024 ** 3:
+                return f"{num / (1024 ** 3):.2f}GB"
+            if num >= 1024 ** 2:
+                return f"{num / (1024 ** 2):.1f}MB"
+            if num >= 1024:
+                return f"{num / 1024:.0f}KB"
+            return f"{int(num)}B"
+
+        with httpx.Client(follow_redirects=True, timeout=60.0) as client:
+            with client.stream("GET", url, headers=req_headers) as resp:
+                if resp.status_code in (401, 403):
+                    raise RuntimeError(f"鉴权被拒绝 (HTTP {resp.status_code})，请检查 HuggingFace 或 Civitai Token 配置")
+                if resp.status_code == 416:
+                    # Range already satisfied
+                    existing_bytes = 0
+                elif resp.status_code >= 400:
+                    raise RuntimeError(f"下载请求失败 (HTTP {resp.status_code})")
+
+                is_partial = resp.status_code == 206
+                mode = "ab" if (is_partial and existing_bytes > 0) else "wb"
+                if mode == "wb":
+                    existing_bytes = 0
+
+                content_len = int(resp.headers.get("content-length") or 0)
+                total_bytes = (existing_bytes + content_len) if content_len > 0 else 0
+                task.total_text = _fmt_bytes(total_bytes) if total_bytes > 0 else "未知"
+
+                downloaded = existing_bytes
+                last_tick = time.time()
+                bytes_since_tick = 0
+
+                with part_file.open(mode) as fp:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        if task._cancel_flag:
+                            return
+                        fp.write(chunk)
+                        downloaded += len(chunk)
+                        bytes_since_tick += len(chunk)
+
+                        now = time.time()
+                        elapsed = now - last_tick
+                        if elapsed >= 0.5:
+                            speed = bytes_since_tick / elapsed
+                            task.downloaded_text = _fmt_bytes(downloaded)
+                            task.speed_text = f"{_fmt_bytes(speed)}/s"
+                            if total_bytes > 0:
+                                task.progress = min(99.9, downloaded / total_bytes * 100.0)
+                                remain = max(0, total_bytes - downloaded)
+                                eta_sec = int(remain / speed) if speed > 1 else 0
+                                task.eta_text = f"{eta_sec}s" if eta_sec < 60 else f"{eta_sec // 60}m{eta_sec % 60}s"
+                            last_tick = now
+                            bytes_since_tick = 0
+
+        if not task._cancel_flag:
+            if dest_file.exists():
+                dest_file.unlink()
+            part_file.rename(dest_file)
+
+
+download_manager = ModelDownloadManager()

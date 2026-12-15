@@ -1,0 +1,94 @@
+{
+  "nodes": [
+    {
+      "id": "ComfyUI-Manager",
+      "name": "ComfyUI-Manager (官方插件管家)",
+      "repo_url": "https://github.com/ltdrdata/ComfyUI-Manager.git",
+      "folder_name": "ComfyUI-Manager",
+      "recommended": true,
+      "tags": ["必备", "管理"],
+      "description": "ComfyUI 必备节点管理器，支持在原生画布内自动检测缺失节点与管理扩展。"
+    },
+    {
+      "id": "AIGODLIKE-ComfyUI-Translation",
+      "name": "ComfyUI 多语言汉化插件",
+      "repo_url": "https://github.com/AIGODLIKE/AIGODLIKE-ComfyUI-Translation.git",
+      "folder_name": "AIGODLIKE-ComfyUI-Translation",
+      "recommended": true,
+      "tags": ["汉化", "体验"],
+      "description": "为原生 ComfyUI 节点界面提供详尽的简体中文菜单与常用节点翻译。"
+    },
+    {
+      "id": "ComfyUI-GGUF",
+      "name": "ComfyUI-GGUF (低显存量化模型加载器)",
+      "repo_url": "https://github.com/city96/ComfyUI-GGUF.git",
+      "folder_name": "ComfyUI-GGUF",
+      "recommended": true,
+      "tags": ["Flux", "低显存", "T4推荐"],
+      "description": "支持在 ComfyUI 中加载 Q4/Q5/Q8 等 GGUF 量化模型，让 Colab 免费版 T4 也能流畅跑 Flux 与视频大模型。"
+    },
+    {
+      "id": "rgthree-comfy",
+      "name": "rgthree-comfy (工作流效率增强套件)",
+      "repo_url": "https://github.com/rgthree/rgthree-comfy.git",
+      "folder_name": "rgthree-comfy",
+      "recommended": true,
+      "tags": ["效率", "组开关"],
+      "description": "提供 Fast Groups Muter/Bypasser、Power Lora Loader、图像对比与种子控制等极高频实用节点。"
+    },
+    {
+      "id": "ComfyUI-Impact-Pack",
+      "name": "ComfyUI-Impact-Pack (人脸修复与局部重绘神器)",
+      "repo_url": "https://github.com/ltdrdata/ComfyUI-Impact-Pack.git",
+      "folder_name": "ComfyUI-Impact-Pack",
+      "recommended": false,
+      "tags": ["FaceDetailer", "重绘"],
+      "description": "包含 FaceDetailer 自动修脸修手、SAM 分割检测与区域细化放大等核心高级工作流节点。"
+    },
+    {
+      "id": "comfyui_controlnet_aux",
+      "name": "ControlNet Auxiliary Preprocessors (控制网预处理器)",
+      "repo_url": "https://github.com/Fannovel16/comfyui_controlnet_aux.git",
+      "folder_name": "comfyui_controlnet_aux",
+      "recommended": false,
+      "tags": ["ControlNet", "预处理"],
+      "description": "集成 Canny、DepthAnything、DWPreprocessor (OpenPose)、LineArt 等全套图像特征提取器。"
+    },
+    {
+      "id": "ComfyUI-KJNodes",
+      "name": "ComfyUI-KJNodes (实用工具集)",
+      "repo_url": "https://github.com/kijai/ComfyUI-KJNodes.git",
+      "folder_name": "ComfyUI-KJNodes",
+      "recommended": false,
+      "tags": ["工具", "视频/Flux"],
+      "description": "海量大型工作流依赖的基础工具节点库，涵盖遮罩处理、批次调度与显存清理节点。"
+    },
+    {
+      "id": "ComfyUI-VideoHelperSuite",
+      "name": "VideoHelperSuite / VHS (视频合成与拆帧)",
+      "repo_url": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+      "folder_name": "ComfyUI-VideoHelperSuite",
+      "recommended": false,
+      "tags": ["视频", "AnimateDiff/Wan"],
+      "description": "视频生成工作流标配，支持加载视频拆帧及将序列帧编码导出为 MP4/GIF/WebP。"
+    },
+    {
+      "id": "ComfyUI_essentials",
+      "name": "ComfyUI Essentials (核心补充工具集)",
+      "repo_url": "https://github.com/cubiq/ComfyUI_essentials.git",
+      "folder_name": "ComfyUI_essentials",
+      "recommended": false,
+      "tags": ["图像", "裁剪缩放"],
+      "description": "由 cubiq 开发的精简高频图像处理、尺寸计算与色彩校正补充节点。"
+    },
+    {
+      "id": "ComfyUI-Easy-Use",
+      "name": "ComfyUI-Easy-Use (一体化极简节点包)",
+      "repo_url": "https://github.com/yolain/ComfyUI-Easy-Use.git",
+      "folder_name": "ComfyUI-Easy-Use",
+      "recommended": false,
+      "tags": ["整合节点", "提效"],
+      "description": "将复杂的加载器与采样流程高度浓缩为易用节点，常见于各类社区分享的精简工作流。"
+    }
+  ]
+}
