@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from backend.core.config import COMFY_DIR, PRESETS_DIR, settings_manager
-from backend.core.storage import MODEL_SUBDIRS, storage_manager
+from backend.core.storage import MODEL_SUBDIRS, sanitize_model_subdir, storage_manager
 
 ARIA2_PROGRESS_RE = re.compile(
     r"\[#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)\((\d+)%\).*?DL:([0-9.]+[A-Za-z]+)(?:\s+ETA:([0-9A-Za-z]+))?\]"
@@ -41,7 +41,7 @@ class DownloadTask:
     ) -> None:
         self.id: str = uuid.uuid4().hex[:10]
         self.url: str = normalize_download_url(url)
-        self.subdir: str = subdir if subdir in MODEL_SUBDIRS else "checkpoints"
+        self.subdir: str = sanitize_model_subdir(subdir or "checkpoints")
         self.filename: str = (filename or "").strip()
         self.target_location: str = "gdrive" if (target_location == "gdrive" and settings_manager.gdrive_available) else "local"
         self.title: str = title or self.filename or self.url.split("/")[-1].split("?")[0] or "模型下载任务"
@@ -148,7 +148,7 @@ class ModelDownloadManager:
             "id": f"custom-{uuid.uuid4().hex[:8]}",
             "name": item["name"].strip(),
             "category": item.get("category") or "custom",
-            "subdir": item.get("subdir") if item.get("subdir") in MODEL_SUBDIRS else "checkpoints",
+            "subdir": sanitize_model_subdir(item.get("subdir") or "checkpoints"),
             "filename": (item.get("filename") or "").strip(),
             "url": normalize_download_url(item["url"]),
             "size_gb": float(item.get("size_gb") or 0),
@@ -184,11 +184,11 @@ class ModelDownloadManager:
         for location, base_dir in roots:
             if not base_dir.exists():
                 continue
-            for subdir in MODEL_SUBDIRS:
-                folder = base_dir / subdir
-                if not folder.exists():
+            for subdir_entry in sorted(base_dir.iterdir(), key=lambda p: p.name.lower()):
+                if not subdir_entry.is_dir() or subdir_entry.name.startswith("."):
                     continue
-                for fpath in sorted(folder.rglob("*")):
+                subdir = subdir_entry.name
+                for fpath in sorted(subdir_entry.rglob("*")):
                     if not fpath.is_file():
                         continue
                     if fpath.suffix.lower() not in MODEL_EXTENSIONS:
@@ -197,7 +197,7 @@ class ModelDownloadManager:
                         continue
                     try:
                         stat = fpath.stat()
-                        rel_name = str(fpath.relative_to(folder)).replace("\\", "/")
+                        rel_name = str(fpath.relative_to(subdir_entry)).replace("\\", "/")
                         results.append(
                             {
                                 "subdir": subdir,
@@ -214,12 +214,11 @@ class ModelDownloadManager:
         return results
 
     def delete_installed_model(self, subdir: str, filename: str, location: str) -> bool:
-        if subdir not in MODEL_SUBDIRS:
-            raise ValueError("非法的模型子目录")
+        clean_sub = sanitize_model_subdir(subdir)
         base = (
-            (settings_manager.gdrive_hub_dir / "models" / subdir)
+            (settings_manager.gdrive_hub_dir / "models" / clean_sub)
             if (location == "gdrive" and settings_manager.gdrive_available)
-            else (COMFY_DIR / "models" / subdir)
+            else (COMFY_DIR / "models" / clean_sub)
         ).resolve()
         target = (base / filename).resolve()
         if not str(target).startswith(str(base)):
@@ -232,18 +231,17 @@ class ModelDownloadManager:
     def copy_model_to_gdrive(self, subdir: str, filename: str) -> Dict[str, Any]:
         if not settings_manager.gdrive_available:
             raise RuntimeError("当前未挂载 Google Drive，无法转存至云盘")
-        if subdir not in MODEL_SUBDIRS:
-            raise ValueError("非法的模型子目录")
-        src_base = (COMFY_DIR / "models" / subdir).resolve()
+        clean_sub = sanitize_model_subdir(subdir)
+        src_base = (COMFY_DIR / "models" / clean_sub).resolve()
         src = (src_base / filename).resolve()
         if not str(src).startswith(str(src_base)) or not src.exists():
             raise FileNotFoundError("源模型文件不存在")
 
-        dst_base = (settings_manager.gdrive_hub_dir / "models" / subdir).resolve()
+        dst_base = (settings_manager.gdrive_hub_dir / "models" / clean_sub).resolve()
         dst = (dst_base / filename).resolve()
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
-        return {"subdir": subdir, "filename": filename, "gdrive_path": str(dst)}
+        return {"subdir": clean_sub, "filename": filename, "gdrive_path": str(dst)}
 
     def enqueue(
         self,

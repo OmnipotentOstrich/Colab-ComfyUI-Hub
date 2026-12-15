@@ -289,15 +289,18 @@ def get_models_catalog() -> Dict[str, Any]:
 def enqueue_model_download(body: DownloadEnqueueRequest) -> Dict[str, Any]:
     if not body.url.strip().startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="请输入有效的 HTTP/HTTPS 模型下载链接")
-    task = download_manager.enqueue(
-        url=body.url,
-        subdir=body.subdir,
-        filename=body.filename,
-        target_location=body.target_location,
-        title=body.title,
-        preset_id=body.preset_id,
-    )
-    return {"ok": True, "task": task}
+    try:
+        task = download_manager.enqueue(
+            url=body.url,
+            subdir=body.subdir,
+            filename=body.filename,
+            target_location=body.target_location,
+            title=body.title,
+            preset_id=body.preset_id,
+        )
+        return {"ok": True, "task": task}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @api_router.post("/models/tasks/{task_id}/cancel")
@@ -312,8 +315,11 @@ def clear_download_tasks() -> Dict[str, Any]:
 
 @api_router.post("/models/presets")
 def add_custom_model_preset(body: CustomModelPresetRequest) -> Dict[str, Any]:
-    created = download_manager.add_custom_preset(body.model_dump())
-    return {"ok": True, "preset": created}
+    try:
+        created = download_manager.add_custom_preset(body.model_dump())
+        return {"ok": True, "preset": created}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @api_router.delete("/models/presets/{preset_id}")

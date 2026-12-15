@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -9,16 +10,38 @@ from backend.core.config import COMFY_DIR, RUNTIME_STATE_DIR, WORKSPACE_ROOT, se
 
 MODEL_SUBDIRS: List[str] = [
     "checkpoints",
+    "diffusion_models",
+    "unet",
     "loras",
     "vae",
-    "controlnet",
+    "text_encoders",
     "clip",
-    "unet",
-    "upscale_models",
-    "embeddings",
+    "controlnet",
     "clip_vision",
+    "upscale_models",
+    "latent_upscale_models",
+    "style_models",
+    "embeddings",
     "ipadapter",
+    "animatediff_models",
+    "audio_encoders",
+    "sams",
+    "ultralytics",
+    "insightface",
+    "pulid",
 ]
+
+_SAFE_SUBDIR_RE = re.compile(r"^[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*$")
+
+
+def sanitize_model_subdir(subdir: str) -> str:
+    """Validate and normalize a relative subdirectory under ComfyUI/models (supports nested paths like ultralytics/bbox)."""
+    cleaned = (subdir or "").strip().replace("\\", "/").strip("/")
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :].strip("/")
+    if not cleaned or ".." in cleaned.split("/") or not _SAFE_SUBDIR_RE.match(cleaned):
+        raise ValueError(f"非法的模型子目录名称: {subdir}")
+    return cleaned
 
 
 class HybridStorageManager:
@@ -108,7 +131,7 @@ class HybridStorageManager:
         return qa
 
     def get_model_target_dir(self, subdir: str, target_location: str = "local") -> Path:
-        clean_sub = subdir if subdir in MODEL_SUBDIRS else "checkpoints"
+        clean_sub = sanitize_model_subdir(subdir)
         if target_location == "gdrive" and settings_manager.gdrive_available:
             dest = settings_manager.gdrive_hub_dir / "models" / clean_sub
         else:
@@ -137,16 +160,25 @@ class HybridStorageManager:
             "colab_gdrive_hub": {
                 "base_path": str(gdrive_models_base),
                 "checkpoints": "checkpoints",
+                "diffusion_models": "diffusion_models\nunet",
+                "unet": "unet\ndiffusion_models",
                 "loras": "loras",
                 "vae": "vae",
+                "text_encoders": "text_encoders\nclip",
+                "clip": "clip\ntext_encoders",
                 "controlnet": "controlnet",
-                "clip": "clip",
-                "unet": "unet",
-                "diffusion_models": "unet",
-                "upscale_models": "upscale_models",
-                "embeddings": "embeddings",
                 "clip_vision": "clip_vision",
+                "upscale_models": "upscale_models",
+                "latent_upscale_models": "latent_upscale_models",
+                "style_models": "style_models",
+                "embeddings": "embeddings",
                 "ipadapter": "ipadapter",
+                "animatediff_models": "animatediff_models",
+                "audio_encoders": "audio_encoders",
+                "sams": "sams",
+                "ultralytics": "ultralytics",
+                "insightface": "insightface",
+                "pulid": "pulid",
             }
         }
         yaml_path.write_text(yaml.safe_dump(mapping, allow_unicode=True, sort_keys=False), encoding="utf-8")

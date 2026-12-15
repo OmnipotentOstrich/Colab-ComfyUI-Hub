@@ -198,7 +198,10 @@ def parse_workflow_fields(workflow: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         elif ctype in ("UNETLoader", "UnetLoaderGGUF"):
             if "unet_name" in inputs:
-                opts = list(models_by_subdir.get("unet", []))
+                opts = []
+                for cand in [*models_by_subdir.get("diffusion_models", []), *models_by_subdir.get("unet", [])]:
+                    if cand not in opts:
+                        opts.append(cand)
                 cur = inputs["unet_name"]
                 if isinstance(cur, str) and cur and cur not in opts:
                     opts.insert(0, cur)
@@ -207,14 +210,39 @@ def parse_workflow_fields(workflow: Dict[str, Any]) -> List[Dict[str, Any]]:
                     title,
                     ctype,
                     "unet_name",
-                    f"{title} (UNet / GGUF)",
+                    f"{title} (diffusion_models / unet)",
                     "model_select",
                     cur,
                     group="model",
                     order=26,
-                    model_subdir="unet",
+                    model_subdir="diffusion_models",
                     options=opts,
                 )
+
+        elif ctype in ("CLIPLoader", "DualCLIPLoader", "TripleCLIPLoader", "CLIPLoaderGGUF", "DualCLIPLoaderGGUF"):
+            clip_opts = []
+            for cand in [*models_by_subdir.get("text_encoders", []), *models_by_subdir.get("clip", [])]:
+                if cand not in clip_opts:
+                    clip_opts.append(cand)
+            for ck in ("clip_name", "clip_name1", "clip_name2", "clip_name3"):
+                if ck in inputs:
+                    cur = inputs[ck]
+                    local_opts = list(clip_opts)
+                    if isinstance(cur, str) and cur and cur not in local_opts:
+                        local_opts.insert(0, cur)
+                    _add_field(
+                        node_id,
+                        title,
+                        ctype,
+                        ck,
+                        f"{title} ({ck})",
+                        "model_select",
+                        cur,
+                        group="model",
+                        order=27,
+                        model_subdir="text_encoders",
+                        options=local_opts,
+                    )
 
         elif ctype in ("LoraLoader", "LoraLoaderModelOnly"):
             if "lora_name" in inputs:

@@ -32,7 +32,28 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
   const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([]);
   const [presets, setPresets] = useState<ModelPreset[]>([]);
   const [installed, setInstalled] = useState<InstalledModel[]>([]);
-  const [subdirs, setSubdirs] = useState<string[]>(['checkpoints', 'loras', 'vae', 'controlnet', 'unet', 'clip', 'upscale_models']);
+  const [subdirs, setSubdirs] = useState<string[]>([
+    'checkpoints',
+    'diffusion_models',
+    'unet',
+    'loras',
+    'vae',
+    'text_encoders',
+    'clip',
+    'controlnet',
+    'clip_vision',
+    'upscale_models',
+    'latent_upscale_models',
+    'style_models',
+    'embeddings',
+    'ipadapter',
+    'animatediff_models',
+    'audio_encoders',
+    'sams',
+    'ultralytics',
+    'insightface',
+    'pulid',
+  ]);
   const [selectedCat, setSelectedCat] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [targetLoc, setTargetLoc] = useState<'local' | 'gdrive'>('local');
@@ -40,6 +61,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
   // Direct URL download form
   const [customUrl, setCustomUrl] = useState('');
   const [customSubdir, setCustomSubdir] = useState('checkpoints');
+  const [manualSubdir, setManualSubdir] = useState('');
   const [customFilename, setCustomFilename] = useState('');
   const [saveAsPreset, setSaveAsPreset] = useState(false);
   const [presetTitle, setPresetTitle] = useState('');
@@ -132,6 +154,12 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
   const handleDirectDownload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!customUrl.trim()) return;
+    const effectiveSubdir =
+      customSubdir === '__custom__' ? manualSubdir.trim().replace(/^models\//, '') : customSubdir;
+    if (!effectiveSubdir) {
+      notify('请输入自定义模型子目录名称', 'error');
+      return;
+    }
     try {
       if (saveAsPreset && presetTitle.trim()) {
         await apiFetch('/api/models/presets', {
@@ -139,7 +167,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
           body: JSON.stringify({
             name: presetTitle.trim(),
             url: customUrl.trim(),
-            subdir: customSubdir,
+            subdir: effectiveSubdir,
             filename: customFilename.trim(),
           }),
         });
@@ -148,7 +176,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
         method: 'POST',
         body: JSON.stringify({
           url: customUrl.trim(),
-          subdir: customSubdir,
+          subdir: effectiveSubdir,
           filename: customFilename.trim() || undefined,
           target_location: targetLoc,
           title: presetTitle.trim() || customFilename.trim() || undefined,
@@ -372,6 +400,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
                 models/{sd}
               </option>
             ))}
+            <option value="__custom__">➕ 自定义子目录...</option>
           </select>
           <input
             type="text"
@@ -385,6 +414,20 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
             <span>立即拉取</span>
           </button>
         </div>
+
+        {customSubdir === '__custom__' && (
+          <div className="flex items-center gap-2 pt-1">
+            <span className="text-xs font-mono text-zinc-400">目标路径: models/</span>
+            <input
+              type="text"
+              required
+              value={manualSubdir}
+              onChange={(e) => setManualSubdir(e.target.value)}
+              placeholder="输入任意子目录，如 diffusion_models 或 ultralytics/bbox"
+              className="studio-input py-1.5 text-xs font-mono w-80"
+            />
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-3 pt-1 text-xs text-zinc-400">
           <label className="inline-flex items-center gap-2 cursor-pointer">
