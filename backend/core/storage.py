@@ -16,6 +16,7 @@ MODEL_SUBDIRS: List[str] = [
     "vae",
     "text_encoders",
     "clip",
+    "LLM",
     "controlnet",
     "clip_vision",
     "upscale_models",
@@ -29,6 +30,11 @@ MODEL_SUBDIRS: List[str] = [
     "ultralytics",
     "insightface",
     "pulid",
+    "florence2",
+    "hypernetworks",
+    "photomaker",
+    "gligen",
+    "vae_approx",
 ]
 
 _SAFE_SUBDIR_RE = re.compile(r"^[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*$")
@@ -130,6 +136,25 @@ class HybridStorageManager:
         qa.mkdir(parents=True, exist_ok=True)
         return qa
 
+    def list_available_model_subdirs(self) -> List[str]:
+        """Return standard subdirs merged with any dynamic folders created by ComfyUI or custom nodes."""
+        merged: List[str] = list(MODEL_SUBDIRS)
+        seen_exact = set(merged)
+        roots = [COMFY_DIR / "models"]
+        if settings_manager.gdrive_available:
+            roots.append(settings_manager.gdrive_hub_dir / "models")
+        for r in roots:
+            if not r.exists():
+                continue
+            try:
+                for entry in sorted(r.iterdir(), key=lambda p: p.name.lower()):
+                    if entry.is_dir() and not entry.name.startswith(".") and entry.name not in seen_exact:
+                        merged.append(entry.name)
+                        seen_exact.add(entry.name)
+            except OSError:
+                pass
+        return merged
+
     def get_model_target_dir(self, subdir: str, target_location: str = "local") -> Path:
         clean_sub = sanitize_model_subdir(subdir)
         if target_location == "gdrive" and settings_manager.gdrive_available:
@@ -166,6 +191,7 @@ class HybridStorageManager:
                 "vae": "vae",
                 "text_encoders": "text_encoders\nclip",
                 "clip": "clip\ntext_encoders",
+                "LLM": "LLM",
                 "controlnet": "controlnet",
                 "clip_vision": "clip_vision",
                 "upscale_models": "upscale_models",

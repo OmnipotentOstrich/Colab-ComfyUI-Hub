@@ -180,7 +180,7 @@ def system_overview() -> Dict[str, Any]:
         "tunnels": tunnel_manager.get_status(),
         "settings": settings_manager.get_public(),
         "downloads": download_manager.list_tasks(),
-        "model_subdirs": MODEL_SUBDIRS,
+        "model_subdirs": storage_manager.list_available_model_subdirs(),
     }
 
 
@@ -283,7 +283,7 @@ def get_models_catalog() -> Dict[str, Any]:
         "presets": download_manager.load_presets(),
         "installed": download_manager.list_installed_models(),
         "tasks": download_manager.list_tasks(),
-        "subdirs": MODEL_SUBDIRS,
+        "subdirs": storage_manager.list_available_model_subdirs(),
     }
 
 

@@ -40,6 +40,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
     'vae',
     'text_encoders',
     'clip',
+    'LLM',
     'controlnet',
     'clip_vision',
     'upscale_models',
@@ -53,6 +54,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
     'ultralytics',
     'insightface',
     'pulid',
+    'florence2',
   ]);
   const [selectedCat, setSelectedCat] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -387,7 +389,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
             required
             value={customUrl}
             onChange={(e) => setCustomUrl(e.target.value)}
-            placeholder="粘贴 HuggingFace 链接 (自动兼容 /blob/ 与 /resolve/) 或 Civitai 下载链接..."
+            placeholder="粘贴单文件直链、Civitai 链接，或 HuggingFace 完整模型仓库地址 (如 LLM/Florence2 仓库主页)..."
             className="studio-input md:col-span-6 font-mono text-xs"
           />
           <select
@@ -395,12 +397,12 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
             onChange={(e) => setCustomSubdir(e.target.value)}
             className="studio-input md:col-span-2"
           >
+            <option value="__custom__">➕ 手动自定义目录...</option>
             {subdirs.map((sd) => (
               <option key={sd} value={sd}>
                 models/{sd}
               </option>
             ))}
-            <option value="__custom__">➕ 自定义子目录...</option>
           </select>
           <input
             type="text"

@@ -21,6 +21,23 @@ CONTENT_DISPOSITION_FILENAME_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";
 MODEL_EXTENSIONS = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft"}
 
 
+def parse_hf_repo_tree_url(url: str) -> Optional[Tuple[str, str, str]]:
+    """
+    Detect if a URL points to a whole HuggingFace model repository rather than a single file
+    (e.g. https://huggingface.co/MiaoshouAI/Florence-2-base-PromptGen-v2.0 or .../tree/main).
+    Returns (owner, repo, branch) or None.
+    """
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.netloc.lower() not in ("huggingface.co", "www.huggingface.co", "hf-mirror.com"):
+        return None
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) == 2 and parts[0] not in ("datasets", "spaces", "docs", "settings"):
+        return parts[0], parts[1], "main"
+    if len(parts) == 4 and parts[2] == "tree":
+        return parts[0], parts[1], parts[3]
+    return None
+
+
 def normalize_download_url(url: str) -> str:
     """Convert HuggingFace /blob/ webpage URLs to /resolve/ direct file URLs automatically."""
     cleaned = url.strip()
@@ -188,8 +205,30 @@ class ModelDownloadManager:
                 if not subdir_entry.is_dir() or subdir_entry.name.startswith("."):
                     continue
                 subdir = subdir_entry.name
+                # Also recognize LLM/VLM folder-based HuggingFace repos containing config.json
+                for child in sorted(subdir_entry.iterdir(), key=lambda p: p.name.lower()):
+                    if child.is_dir() and ((child / "config.json").exists() or (child / "model_index.json").exists()):
+                        dir_bytes = storage_manager._dir_size_bytes(child)
+                        results.append(
+                            {
+                                "subdir": subdir,
+                                "filename": f"{child.name}/ (完整模型目录)",
+                                "location": location,
+                                "size_mb": round(dir_bytes / (1024 ** 2), 1),
+                                "size_gb": round(dir_bytes / (1024 ** 3), 2),
+                                "modified_at": child.stat().st_mtime,
+                                "full_path": str(child),
+                            }
+                        )
                 for fpath in sorted(subdir_entry.rglob("*")):
                     if not fpath.is_file():
+                        continue
+                    # Skip individual weight files already summarized under a HF model directory
+                    rel_parts = fpath.relative_to(subdir_entry).parts
+                    if len(rel_parts) > 1 and (
+                        (subdir_entry / rel_parts[0] / "config.json").exists()
+                        or (subdir_entry / rel_parts[0] / "model_index.json").exists()
+                    ):
                         continue
                     if fpath.suffix.lower() not in MODEL_EXTENSIONS:
                         continue
@@ -215,16 +254,20 @@ class ModelDownloadManager:
 
     def delete_installed_model(self, subdir: str, filename: str, location: str) -> bool:
         clean_sub = sanitize_model_subdir(subdir)
+        clean_fname = filename.replace("/ (完整模型目录)", "").strip("/")
         base = (
             (settings_manager.gdrive_hub_dir / "models" / clean_sub)
             if (location == "gdrive" and settings_manager.gdrive_available)
             else (COMFY_DIR / "models" / clean_sub)
         ).resolve()
-        target = (base / filename).resolve()
+        target = (base / clean_fname).resolve()
         if not str(target).startswith(str(base)):
             raise ValueError("非法的模型文件路径")
-        if target.exists() and target.is_file():
-            target.unlink()
+        if target.exists():
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink()
             return True
         return False
 
@@ -358,22 +401,26 @@ class ModelDownloadManager:
 
             task.status = "downloading"
             try:
-                final_url, headers, resolved_name = self._prepare_authenticated_download(task.url, task.filename)
-                task.filename = resolved_name
-                if not task.title or task.title.startswith("http"):
-                    task.title = resolved_name
-
-                dest_dir = storage_manager.get_model_target_dir(task.subdir, task.target_location)
-                dest_file = dest_dir / resolved_name
-                task.dest_path = str(dest_file)
-
-                aria2_bin = shutil.which("aria2c")
-                if aria2_bin:
-                    task.engine = "aria2c"
-                    self._download_with_aria2(aria2_bin, task, final_url, headers, dest_dir, resolved_name)
+                hf_repo = parse_hf_repo_tree_url(task.url)
+                if hf_repo:
+                    self._execute_hf_repo_download(task, hf_repo)
                 else:
-                    task.engine = "httpx"
-                    self._download_with_httpx(task, final_url, headers, dest_file)
+                    final_url, headers, resolved_name = self._prepare_authenticated_download(task.url, task.filename)
+                    task.filename = resolved_name
+                    if not task.title or task.title.startswith("http"):
+                        task.title = resolved_name
+
+                    dest_dir = storage_manager.get_model_target_dir(task.subdir, task.target_location)
+                    dest_file = dest_dir / resolved_name
+                    task.dest_path = str(dest_file)
+
+                    aria2_bin = shutil.which("aria2c")
+                    if aria2_bin:
+                        task.engine = "aria2c"
+                        self._download_with_aria2(aria2_bin, task, final_url, headers, dest_dir, resolved_name)
+                    else:
+                        task.engine = "httpx"
+                        self._download_with_httpx(task, final_url, headers, dest_file)
 
                 if task._cancel_flag:
                     task.status = "cancelled"
@@ -391,6 +438,58 @@ class ModelDownloadManager:
                     task.status = "error"
                     task.error = str(exc)
                     task.finished_at = time.time()
+
+    def _execute_hf_repo_download(self, task: DownloadTask, hf_repo: Tuple[str, str, str]) -> None:
+        """Download an entire HuggingFace Transformers/LLM/VLM repository folder into models/<subdir>/<repo_name>/."""
+        owner, repo, branch = hf_repo
+        parsed = urllib.parse.urlsplit(task.url)
+        host = f"{parsed.scheme}://{parsed.netloc}"
+        cfg = settings_manager.get_all()
+        hf_token = (cfg.get("hf_token") or "").strip()
+        headers: Dict[str, str] = {"User-Agent": "Colab-ComfyUI-Hub/1.0"}
+        if hf_token:
+            headers["Authorization"] = f"Bearer {hf_token}"
+
+        folder_name = Path(task.filename.strip() if task.filename else repo).name
+        task.title = f"{owner}/{repo} (完整仓库 -> {task.subdir}/{folder_name})"
+        base_dest = storage_manager.get_model_target_dir(task.subdir, task.target_location) / folder_name
+        base_dest.mkdir(parents=True, exist_ok=True)
+        task.dest_path = str(base_dest)
+
+        tree_api = f"{host}/api/models/{owner}/{repo}/tree/{branch}?recursive=true"
+        with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+            resp = client.get(tree_api, headers=headers)
+            if resp.status_code != 200:
+                raise RuntimeError(f"读取 HuggingFace 仓库文件树失败 (HTTP {resp.status_code})")
+            entries = [
+                e
+                for e in resp.json()
+                if isinstance(e, dict)
+                and e.get("type") == "file"
+                and not str(e.get("path", "")).startswith(".git")
+            ]
+
+        if not entries:
+            raise RuntimeError("该 HuggingFace 仓库下未找到可下载的模型文件")
+
+        aria2_bin = shutil.which("aria2c")
+        total_files = len(entries)
+        for idx, entry in enumerate(entries, start=1):
+            if task._cancel_flag:
+                return
+            rpath = str(entry["path"]).lstrip("/")
+            file_url = f"{host}/{owner}/{repo}/resolve/{branch}/{urllib.parse.quote(rpath)}"
+            target_file = (base_dest / rpath).resolve()
+            if not str(target_file).startswith(str(base_dest.resolve())):
+                continue
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            task.downloaded_text = f"文件 {idx}/{total_files}"
+            task.total_text = rpath
+            if aria2_bin:
+                self._download_with_aria2(aria2_bin, task, file_url, headers, target_file.parent, target_file.name)
+            else:
+                self._download_with_httpx(task, file_url, headers, target_file)
+            task.progress = round(idx / total_files * 100.0, 1)
 
     def _download_with_aria2(
         self,
