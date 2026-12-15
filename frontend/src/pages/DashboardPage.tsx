@@ -142,14 +142,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     }
   };
 
-  const handleTunnelAction = async (name: 'hub' | 'comfy', action: 'start' | 'stop') => {
+  const handleTunnelAction = async (
+    name: 'hub' | 'comfy',
+    action: 'start' | 'stop',
+    provider: 'auto' | 'cloudflare' | 'localhost_run' = 'auto'
+  ) => {
     setBusy(true);
     try {
       await apiFetch(`/api/tunnels/${action}`, {
         method: 'POST',
-        body: JSON.stringify({ name }),
+        body: JSON.stringify(action === 'start' ? { name, provider } : { name }),
       });
-      notify(`${name === 'hub' ? '管理台' : 'ComfyUI'} Cloudflare 隧道已${action === 'start' ? '请求启动' : '停止'}`);
+      notify(`${name === 'hub' ? '管理台' : 'ComfyUI'} 穿透隧道已${action === 'start' ? '请求启动' : '停止'}`);
       onRefreshOverview();
     } catch (err: any) {
       notify(err.message, 'error');
@@ -359,23 +363,38 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     </div>
 
                     {info?.status === 'running' || info?.status === 'starting' ? (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleTunnelAction(key, 'stop')}
-                        className="text-[11px] text-rose-300 hover:text-rose-200"
-                      >
-                        断开隧道
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
+                          {info.provider === 'localhost_run' ? 'SSH 备选' : 'Cloudflare'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleTunnelAction(key, 'stop')}
+                          className="text-[11px] text-rose-300 hover:text-rose-200"
+                        >
+                          断开
+                        </button>
+                      </div>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleTunnelAction(key, 'start')}
-                        className="text-[11px] text-indigo-400 hover:text-indigo-300 font-medium"
-                      >
-                        开启穿透
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleTunnelAction(key, 'start', 'auto')}
+                          className="text-[11px] text-indigo-400 hover:text-indigo-300 font-medium"
+                        >
+                          智能穿透
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleTunnelAction(key, 'start', 'localhost_run')}
+                          className="text-[11px] text-zinc-400 hover:text-zinc-200"
+                        >
+                          SSH线路
+                        </button>
+                      </div>
                     )}
                   </div>
 

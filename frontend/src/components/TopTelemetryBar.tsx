@@ -58,6 +58,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   const comfyStatus = comfy?.status || 'stopped';
   const comfyUrl =
     tunnels?.comfy?.public_url ||
+    tunnels?.comfy?.colab_proxy_url ||
     (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
       ? tunnels?.local_comfy_url
       : null);

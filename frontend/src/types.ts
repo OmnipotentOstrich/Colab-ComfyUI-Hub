@@ -50,11 +50,14 @@ export interface SystemTelemetry {
 export interface TunnelInfo {
   name: string;
   local_port: number;
+  provider?: string;
   status: 'stopped' | 'starting' | 'running' | 'error';
   public_url: string | null;
+  colab_proxy_url?: string | null;
   error: string | null;
   started_at: number | null;
   pid: number | null;
+  recent_logs?: string[];
 }
 
 export interface TunnelsState {

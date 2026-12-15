@@ -30,7 +30,9 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
     window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
 
   const targetUrl =
-    tunnels?.comfy?.public_url || (isLocalBrowser ? tunnels?.local_comfy_url : null);
+    tunnels?.comfy?.public_url ||
+    tunnels?.comfy?.colab_proxy_url ||
+    (isLocalBrowser ? tunnels?.local_comfy_url : null);
 
   const handleStartBoth = async () => {
     setBusy(true);
