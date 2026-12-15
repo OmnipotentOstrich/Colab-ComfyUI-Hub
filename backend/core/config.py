@@ -44,6 +44,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "fp16_vae": True,
     "enable_gdrive_models": True,
     "enable_gdrive_output": True,
+    "enable_gdrive_nodes": True,
     "auto_start_tunnel": IS_COLAB,
     "default_download_target": "local",  # local (Colab fast disk) | gdrive
 }

@@ -56,6 +56,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [extraArgs, setExtraArgs] = useState(settings?.comfy_extra_args || '');
   const [gdriveModels, setGdriveModels] = useState(settings?.enable_gdrive_models ?? true);
   const [gdriveOutput, setGdriveOutput] = useState(settings?.enable_gdrive_output ?? true);
+  const [gdriveNodes, setGdriveNodes] = useState(settings?.enable_gdrive_nodes ?? true);
   const [autoTunnel, setAutoTunnel] = useState(settings?.auto_start_tunnel ?? false);
   const [newPin, setNewPin] = useState('');
   const [busy, setBusy] = useState(false);
@@ -68,6 +69,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       setExtraArgs(settings.comfy_extra_args);
       setGdriveModels(settings.enable_gdrive_models);
       setGdriveOutput(settings.enable_gdrive_output);
+      setGdriveNodes(settings.enable_gdrive_nodes ?? true);
       setAutoTunnel(settings.auto_start_tunnel);
     }
   }, [settings]);
@@ -130,6 +132,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           comfy_extra_args: extraArgs,
           enable_gdrive_models: gdriveModels,
           enable_gdrive_output: gdriveOutput,
+          enable_gdrive_nodes: gdriveNodes,
           auto_start_tunnel: autoTunnel,
         }),
       });
@@ -525,6 +528,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <span className="flex items-center gap-1.5">
                 <Cloud className="w-3.5 h-3.5 text-sky-400" />
                 零拷贝挂载云盘共享模型库 (extra_model_paths.yaml)
+              </span>
+            </label>
+
+            <label className="flex items-center gap-2.5 bg-white/[0.02] border border-white/[0.06] rounded-lg p-2.5 cursor-pointer sm:col-span-2">
+              <input
+                type="checkbox"
+                checked={gdriveNodes}
+                onChange={(e) => setGdriveNodes(e.target.checked)}
+                className="rounded border-white/20 bg-black/40 text-indigo-500"
+              />
+              <span className="flex items-center gap-1.5">
+                <Cloud className="w-3.5 h-3.5 text-violet-400" />
+                自动记忆并备份已装插件与本地自定义节点至 Google Drive，下次开机自动恢复 (custom_nodes/)
               </span>
             </label>
           </div>

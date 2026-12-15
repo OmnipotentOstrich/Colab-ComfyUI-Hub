@@ -7,6 +7,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     Request,
@@ -51,6 +52,7 @@ class SettingsUpdateRequest(BaseModel):
     fp16_vae: Optional[bool] = None
     enable_gdrive_models: Optional[bool] = None
     enable_gdrive_output: Optional[bool] = None
+    enable_gdrive_nodes: Optional[bool] = None
     auto_start_tunnel: Optional[bool] = None
     default_download_target: Optional[str] = None
 
@@ -398,6 +400,71 @@ def uninstall_custom_node(body: NodeFolderRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="缺少插件目录名")
     try:
         return {"ok": nodes_manager.uninstall_node(body.folder_name)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/nodes/upload-zip")
+async def upload_local_node_zip(
+    file: UploadFile = File(...),
+    folder_name: str = Form(""),
+    overwrite: bool = Form(True),
+    auto_install_deps: bool = Form(True),
+) -> Dict[str, Any]:
+    content = await file.read()
+    try:
+        res = nodes_manager.install_local_zip(
+            zip_bytes=content,
+            original_filename=file.filename or "custom_node.zip",
+            custom_folder_name=folder_name.strip() or None,
+            overwrite=overwrite,
+            auto_install_deps=auto_install_deps,
+        )
+        return {"ok": True, **res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/nodes/upload-folder")
+async def upload_local_node_folder(
+    files: List[UploadFile] = File(...),
+    rel_paths_json: str = Form(...),
+    folder_name: str = Form(""),
+    overwrite: bool = Form(True),
+    auto_install_deps: bool = Form(True),
+) -> Dict[str, Any]:
+    import json as _json
+
+    try:
+        rel_paths = _json.loads(rel_paths_json)
+        if not isinstance(rel_paths, list) or len(rel_paths) != len(files):
+            raise ValueError("文件夹相对路径清单与上传文件数量不一致")
+        pairs: List[ tuple[str, bytes] ] = []
+        for rp, uf in zip(rel_paths, files):
+            pairs.append((str(rp), await uf.read()))
+        res = nodes_manager.install_local_folder_files(
+            files_with_relpaths=pairs,
+            custom_folder_name=folder_name.strip() or None,
+            overwrite=overwrite,
+            auto_install_deps=auto_install_deps,
+        )
+        return {"ok": True, **res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/nodes/gdrive-sync")
+def sync_nodes_to_gdrive() -> Dict[str, Any]:
+    res = nodes_manager.sync_all_to_gdrive()
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("reason", "云盘同步失败"))
+    return res
+
+
+@api_router.post("/nodes/gdrive-restore")
+def restore_nodes_from_gdrive() -> Dict[str, Any]:
+    try:
+        return {"ok": True, **nodes_manager.restore_from_gdrive_async()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -257,6 +257,17 @@ class ComfyProcessManager:
                         )
 
                 storage_manager.ensure_directories()
+
+                # Auto-restore user's saved Git & locally uploaded custom_nodes from Google Drive
+                if settings_manager.gdrive_available and settings_manager.get_all().get("enable_gdrive_nodes", True):
+                    try:
+                        from backend.core.nodes_manager import nodes_manager
+
+                        nodes_manager.restore_from_gdrive_sync()
+                        nodes_manager.sync_all_to_gdrive()
+                    except Exception as restore_exc:
+                        self.append_log(f"云盘插件同步提示: {restore_exc}", source="deploy", level="warn")
+
                 self.append_log("ComfyUI 部署/更新完成！现在可以点击「启动 ComfyUI」。", source="deploy")
                 with self._lock:
                     self._status = "stopped"

@@ -87,6 +87,7 @@ export interface HubSettings {
   fp16_vae: boolean;
   enable_gdrive_models: boolean;
   enable_gdrive_output: boolean;
+  enable_gdrive_nodes?: boolean;
   auto_start_tunnel: boolean;
   default_download_target: 'local' | 'gdrive';
   has_hf_token: boolean;
@@ -170,10 +171,20 @@ export interface InstalledCustomNode {
   folder_name: string;
   base_name: string;
   enabled: boolean;
+  source_type?: 'git' | 'local';
+  backed_up?: boolean;
   remote_url: string | null;
   commit: string | null;
   has_requirements: boolean;
   busy_action?: string | null;
+}
+
+export interface GdriveNodesSyncInfo {
+  available: boolean;
+  enabled: boolean;
+  git_count: number;
+  local_zip_count: number;
+  backup_dir: string | null;
 }
 
 export interface WorkflowField {
