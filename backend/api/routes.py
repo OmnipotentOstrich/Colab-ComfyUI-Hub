@@ -57,6 +57,7 @@ class SettingsUpdateRequest(BaseModel):
     comfy_extra_args: Optional[str] = None
     vram_mode: Optional[str] = None
     fp16_vae: Optional[bool] = None
+    disable_mmap_on_gdrive: Optional[bool] = None
     enable_gdrive_models: Optional[bool] = None
     enable_gdrive_output: Optional[bool] = None
     enable_gdrive_nodes: Optional[bool] = None
@@ -448,6 +449,24 @@ def delete_installed_model(body: DeleteModelRequest) -> Dict[str, Any]:
 def copy_model_to_gdrive(body: CopyModelRequest) -> Dict[str, Any]:
     try:
         res = download_manager.copy_model_to_gdrive(body.subdir, body.filename)
+        return {"ok": True, **res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/models/cache-to-local")
+def cache_model_to_local(body: CopyModelRequest) -> Dict[str, Any]:
+    try:
+        res = download_manager.cache_gdrive_model_to_local(body.subdir, body.filename)
+        return {"ok": True, **res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/models/cache-all-to-local")
+def cache_all_models_to_local() -> Dict[str, Any]:
+    try:
+        res = download_manager.cache_all_gdrive_models_to_local()
         return {"ok": True, **res}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

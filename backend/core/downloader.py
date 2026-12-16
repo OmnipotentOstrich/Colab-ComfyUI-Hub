@@ -282,6 +282,9 @@ class ModelDownloadManager:
                 local_link = COMFY_DIR / "models" / clean_sub / clean_fname
                 if local_link.is_symlink():
                     local_link.unlink(missing_ok=True)
+            elif location == "local" and settings_manager.gdrive_available:
+                # Re-establish zero-copy symlink if the model still exists on Google Drive
+                storage_manager.sync_gdrive_models_symlinks()
             return True
         return False
 
@@ -444,6 +447,165 @@ class ModelDownloadManager:
 
         threading.Thread(target=_copy_worker, daemon=True).start()
         return {"subdir": clean_sub, "filename": clean_fname, "gdrive_path": str(dst), "task": task.to_dict()}
+
+    def cache_gdrive_model_to_local(self, subdir: str, filename: str) -> Dict[str, Any]:
+        """
+        Pre-warm (sequentially stream in 8MB blocks) a Google Drive model onto Colab's local NVMe SSD
+        (/content/ComfyUI/models/...) so ComfyUI loads it at ~2,000 MB/s instead of FUSE Drive speeds.
+        """
+        if not settings_manager.gdrive_available:
+            raise RuntimeError("当前未挂载 Google Drive")
+        clean_sub = sanitize_model_subdir(subdir)
+        clean_fname = filename.replace("/ (完整模型目录)", "").strip("/")
+
+        src_base = (settings_manager.gdrive_hub_dir / "models" / clean_sub).resolve()
+        src = (src_base / clean_fname).resolve()
+        if not str(src).startswith(str(src_base)) or not src.exists():
+            raise FileNotFoundError(f"云盘源模型不存在: {clean_fname}")
+
+        dst_base = (COMFY_DIR / "models" / clean_sub).resolve()
+        dst_base.mkdir(parents=True, exist_ok=True)
+        dst = dst_base / clean_fname
+
+        with self._lock:
+            for tid in self._task_order:
+                t = self._tasks.get(tid)
+                if (
+                    t
+                    and t.engine == "高速盘预热"
+                    and t.subdir == clean_sub
+                    and t.filename == clean_fname
+                    and t.status in ("queued", "downloading")
+                ):
+                    return {"subdir": clean_sub, "filename": clean_fname, "local_path": str(dst), "task": t.to_dict()}
+
+        if src.is_dir():
+            file_pairs: List[Tuple[Path, Path]] = [
+                (fp, dst / fp.relative_to(src)) for fp in sorted(src.rglob("*")) if fp.is_file()
+            ]
+        else:
+            file_pairs = [(src, dst)]
+
+        total_bytes = sum(fp.stat().st_size for fp, _ in file_pairs)
+        needed_bytes = sum(
+            fp.stat().st_size
+            for fp, dp in file_pairs
+            if dp.is_symlink() or not (dp.exists() and dp.is_file() and dp.stat().st_size == fp.stat().st_size)
+        )
+        free_bytes = shutil.disk_usage(dst_base).free
+        safety_margin = 512 * 1024 * 1024  # keep 512MB breathing room on Colab temp SSD
+        if needed_bytes + safety_margin > free_bytes:
+            raise RuntimeError(
+                f"Colab 临时高速盘剩余空间不足：预热 {clean_fname} 需要 {needed_bytes / (1024 ** 3):.2f} GB，"
+                f"当前仅剩 {free_bytes / (1024 ** 3):.2f} GB。"
+            )
+
+        task = DownloadTask(
+            url=f"gdrive://{clean_sub}/{clean_fname}",
+            subdir=clean_sub,
+            filename=clean_fname,
+            target_location="local",
+            title=f"⚡ 预热至高速盘: {clean_fname}",
+        )
+        task.engine = "高速盘预热"
+        task.dest_path = str(dst)
+        task.total_text = self._format_bytes(total_bytes)
+        task.status = "downloading"
+
+        with self._lock:
+            self._tasks[task.id] = task
+            self._task_order.insert(0, task.id)
+
+        def _prewarm_worker() -> None:
+            copied = 0
+            last_tick = time.time()
+            bytes_since_tick = 0
+            chunk_size = 8 * 1024 * 1024  # 8MB sequential reads maximize Google Drive FUSE throughput
+            current_part: Optional[Path] = None
+            try:
+                if dst.is_symlink() and src.is_dir():
+                    dst.unlink()
+                    dst.mkdir(parents=True, exist_ok=True)
+
+                for s_file, d_file in file_pairs:
+                    if task._cancel_flag:
+                        task.status = "cancelled"
+                        return
+                    if not d_file.parent.is_symlink():
+                        d_file.parent.mkdir(parents=True, exist_ok=True)
+                    f_size = s_file.stat().st_size
+                    if not d_file.is_symlink() and d_file.exists() and d_file.is_file() and d_file.stat().st_size == f_size:
+                        copied += f_size
+                        if total_bytes > 0:
+                            task.progress = min(99.9, copied / total_bytes * 100.0)
+                        task.downloaded_text = self._format_bytes(copied)
+                        continue
+
+                    part_path = d_file.parent / (d_file.name + ".localpart")
+                    current_part = part_path
+                    with s_file.open("rb") as rfp, part_path.open("wb") as wfp:
+                        while True:
+                            if task._cancel_flag:
+                                break
+                            buf = rfp.read(chunk_size)
+                            if not buf:
+                                break
+                            wfp.write(buf)
+                            copied += len(buf)
+                            bytes_since_tick += len(buf)
+
+                            now = time.time()
+                            elapsed = now - last_tick
+                            if elapsed >= 0.5:
+                                spd = bytes_since_tick / elapsed
+                                task.downloaded_text = self._format_bytes(copied)
+                                task.speed_text = f"{self._format_bytes(spd)}/s"
+                                if total_bytes > 0:
+                                    task.progress = min(99.9, copied / total_bytes * 100.0)
+                                    rem = max(0, total_bytes - copied)
+                                    eta_s = int(rem / spd) if spd > 1 else 0
+                                    task.eta_text = f"{eta_s}s" if eta_s < 60 else f"{eta_s // 60}m{eta_s % 60}s"
+                                last_tick = now
+                                bytes_since_tick = 0
+
+                    if task._cancel_flag:
+                        part_path.unlink(missing_ok=True)
+                        task.status = "cancelled"
+                        return
+
+                    if d_file.is_symlink():
+                        d_file.unlink()
+                    part_path.replace(d_file)
+                    current_part = None
+
+                task.downloaded_text = self._format_bytes(total_bytes)
+                task.progress = 100.0
+                task.status = "completed"
+                task.speed_text = "已缓存至高速盘"
+                task.eta_text = "0s"
+                task.finished_at = time.time()
+            except Exception as exc:
+                if current_part is not None:
+                    current_part.unlink(missing_ok=True)
+                task.status = "cancelled" if task._cancel_flag else "error"
+                if not task._cancel_flag:
+                    task.error = f"预热至本地高速盘失败: {exc}"
+                task.finished_at = time.time()
+
+        threading.Thread(target=_prewarm_worker, daemon=True).start()
+        return {"subdir": clean_sub, "filename": clean_fname, "local_path": str(dst), "task": task.to_dict()}
+
+    def cache_all_gdrive_models_to_local(self) -> Dict[str, Any]:
+        if not settings_manager.gdrive_available:
+            raise RuntimeError("当前未挂载 Google Drive")
+        items = self.list_installed_models()
+        local_keys = {(m["subdir"], m["filename"]) for m in items if m["location"] == "local"}
+        gdrive_only = [m for m in items if m["location"] == "gdrive" and (m["subdir"], m["filename"]) not in local_keys]
+        queued: List[Dict[str, Any]] = []
+        for m in gdrive_only:
+            res = self.cache_gdrive_model_to_local(m["subdir"], m["filename"])
+            queued.append(res["task"])
+        return {"queued_count": len(queued), "tasks": queued}
 
     def enqueue(
         self,

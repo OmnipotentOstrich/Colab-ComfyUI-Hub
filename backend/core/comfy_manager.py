@@ -184,6 +184,15 @@ class ComfyProcessManager:
         if extra_yaml and extra_yaml.exists():
             flags.extend(["--extra-model-paths-config", str(extra_yaml)])
 
+        # Eliminate 30x-50x safetensors mmap 4KB random-read FUSE bottleneck on Google Drive when RAM >= 22GB
+        if (
+            cfg.get("disable_mmap_on_gdrive", True)
+            and settings_manager.gdrive_available
+            and cfg.get("enable_gdrive_models", True)
+            and psutil.virtual_memory().total >= 22 * (1024 ** 3)
+        ):
+            flags.append("--disable-mmap")
+
         if vram_mode == "auto":
             rec = recommend_comfy_flags()
             flags.extend(rec["recommended_flags"])

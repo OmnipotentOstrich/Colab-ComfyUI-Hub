@@ -159,6 +159,7 @@ export interface HubSettings {
   comfy_extra_args: string;
   vram_mode: string;
   fp16_vae: boolean;
+  disable_mmap_on_gdrive?: boolean;
   enable_gdrive_models: boolean;
   enable_gdrive_output: boolean;
   enable_gdrive_nodes?: boolean;

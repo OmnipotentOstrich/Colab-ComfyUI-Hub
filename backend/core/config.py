@@ -46,6 +46,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "comfy_extra_args": "",
     "vram_mode": "auto",  # auto | highvram | normalvram | lowvram | cpu
     "fp16_vae": True,
+    "disable_mmap_on_gdrive": True,
     "enable_gdrive_models": True,
     "enable_gdrive_output": True,
     "enable_gdrive_nodes": True,

@@ -54,6 +54,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [installTranslation, setInstallTranslation] = useState(true);
   const [vramMode, setVramMode] = useState(settings?.vram_mode || 'auto');
   const [fp16Vae, setFp16Vae] = useState(settings?.fp16_vae ?? true);
+  const [disableMmapGdrive, setDisableMmapGdrive] = useState(settings?.disable_mmap_on_gdrive ?? true);
   const [extraArgs, setExtraArgs] = useState(settings?.comfy_extra_args || '');
   const [gdriveModels, setGdriveModels] = useState(settings?.enable_gdrive_models ?? true);
   const [gdriveOutput, setGdriveOutput] = useState(settings?.enable_gdrive_output ?? true);
@@ -68,6 +69,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     if (settings) {
       setVramMode(settings.vram_mode);
       setFp16Vae(settings.fp16_vae);
+      setDisableMmapGdrive(settings.disable_mmap_on_gdrive ?? true);
       setExtraArgs(settings.comfy_extra_args);
       setGdriveModels(settings.enable_gdrive_models);
       setGdriveOutput(settings.enable_gdrive_output);
@@ -131,6 +133,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         body: JSON.stringify({
           vram_mode: vramMode,
           fp16_vae: fp16Vae,
+          disable_mmap_on_gdrive: disableMmapGdrive,
           comfy_extra_args: extraArgs,
           enable_gdrive_models: gdriveModels,
           enable_gdrive_output: gdriveOutput,
@@ -582,6 +585,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <span className="flex items-center gap-1.5">
                 <Cloud className="w-3.5 h-3.5 text-sky-400" />
                 零拷贝挂载云盘共享模型库 (extra_model_paths.yaml)
+              </span>
+            </label>
+
+            <label className="flex items-center gap-2.5 bg-white/[0.02] border border-white/[0.06] rounded-lg p-2.5 cursor-pointer sm:col-span-2">
+              <input
+                type="checkbox"
+                checked={disableMmapGdrive}
+                onChange={(e) => setDisableMmapGdrive(e.target.checked)}
+                className="rounded border-white/20 bg-black/40 text-indigo-500"
+              />
+              <span>
+                ⚡ 云盘模型极速顺序加载 (--disable-mmap · 消除 Google Drive 随机分页卡顿，提速 10~30 倍，大内存实例默认开启)
               </span>
             </label>
 

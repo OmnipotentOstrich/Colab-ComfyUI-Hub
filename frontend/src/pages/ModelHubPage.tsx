@@ -12,6 +12,7 @@ import {
   Link2,
   FolderPlus,
   ArrowUpRight,
+  Zap,
 } from 'lucide-react';
 import { DownloadTask, HubSettings, InstalledModel, ModelPreset } from '../types';
 import { apiFetch } from '../services/api';
@@ -252,6 +253,35 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
         body: JSON.stringify({ subdir: m.subdir, filename: m.filename }),
       });
       notify(`已加入后台云盘转存队列：${m.filename}，可在上方「下载任务队列」查看实时写入进度！`);
+      onRefreshOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleCacheToLocal = async (m: InstalledModel) => {
+    try {
+      await apiFetch('/api/models/cache-to-local', {
+        method: 'POST',
+        body: JSON.stringify({ subdir: m.subdir, filename: m.filename }),
+      });
+      notify(`已启动后台高速盘预热：${m.filename}，缓存完成后 ComfyUI 加载将提速至本地 NVMe 极速！`);
+      onRefreshOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleCacheAllGdriveToLocal = async () => {
+    try {
+      const res = await apiFetch<{ queued_count: number }>('/api/models/cache-all-to-local', {
+        method: 'POST',
+      });
+      notify(
+        res.queued_count > 0
+          ? `已将 ${res.queued_count} 个云盘模型加入后台高速盘预热队列！`
+          : '所有云盘模型均已预热在本地高速盘中'
+      );
       onRefreshOverview();
     } catch (err: any) {
       notify(err.message, 'error');
@@ -673,13 +703,31 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
 
       {/* Installed Models Inventory */}
       <div className="studio-card p-5 space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-white">
-            当前可用模型资产 ({installed.length})
-          </h3>
-          <span className="text-xs text-zinc-400">
-            临时盘与云盘共享目录的模型均已被 ComfyUI 自动识别
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">
+              当前可用模型资产 ({installed.length})
+            </h3>
+            <span className="text-xs text-zinc-400">
+              云盘模型点击「⚡ 预热高速盘」可在后台提前缓存至本地 NVMe SSD，实现数秒极速加载
+            </span>
+          </div>
+          {installed.some(
+            (m) =>
+              m.location === 'gdrive' &&
+              !installed.some(
+                (x) => x.location === 'local' && x.subdir === m.subdir && x.filename === m.filename
+              )
+          ) && (
+            <button
+              type="button"
+              onClick={handleCacheAllGdriveToLocal}
+              className="studio-btn-secondary text-xs py-1.5 border-amber-500/30 text-amber-300"
+            >
+              <Zap className="w-3.5 h-3.5 text-amber-400" />
+              <span>一键预热全部云盘模型至高速盘</span>
+            </button>
+          )}
         </div>
 
         {installed.length === 0 ? (
@@ -736,6 +784,39 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
                           >
                             <ArrowUpRight className="w-3.5 h-3.5" />
                             <span>{isCopying ? '云盘写入中...' : '转存云盘'}</span>
+                          </button>
+                        );
+                      })()}
+                      {m.location === 'gdrive' && (() => {
+                        const cleanName = m.filename.replace('/ (完整模型目录)', '').replace(/^\/+|\/+$/g, '');
+                        const alreadyCachedLocal = installed.some(
+                          (x) => x.location === 'local' && x.subdir === m.subdir && x.filename === m.filename
+                        );
+                        const isPrewarming = liveTasks.some(
+                          (t) =>
+                            t.engine === '高速盘预热' &&
+                            t.subdir === m.subdir &&
+                            t.filename === cleanName &&
+                            (t.status === 'downloading' || t.status === 'queued')
+                        );
+                        if (alreadyCachedLocal) {
+                          return (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-amber-300/90">
+                              <Zap className="w-3 h-3" />
+                              <span>已预热高速盘</span>
+                            </span>
+                          );
+                        }
+                        return (
+                          <button
+                            type="button"
+                            disabled={isPrewarming}
+                            onClick={() => handleCacheToLocal(m)}
+                            className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 disabled:opacity-50"
+                            title="后台顺序预读缓存至 Colab 本地 NVMe SSD，首次生图加载提速 10~30 倍"
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                            <span>{isPrewarming ? '高速盘预热中...' : '预热高速盘'}</span>
                           </button>
                         );
                       })()}
