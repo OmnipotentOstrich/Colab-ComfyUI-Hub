@@ -82,8 +82,57 @@ class HybridStorageManager:
 
             # Sync / link native ComfyUI workflows folder on POSIX (Colab Linux)
             self._sync_workflows_link(local_workflows, hub_dir / "workflows")
+            # Auto-symlink all Google Drive models into /content/ComfyUI/models/* so third-party nodes (like LLM/Florence2/InsightFace) that ignore extra_model_paths.yaml also find them!
+            if settings_manager.get_all().get("enable_gdrive_models", True):
+                self.sync_gdrive_models_symlinks()
 
         return result
+
+    def sync_gdrive_models_symlinks(self) -> int:
+        """
+        Create zero-copy symlinks in COMFY_DIR/models/<subdir>/<entry> for every file/folder stored in
+        Google Drive ComfyUI_Hub/models/<subdir>/<entry>. Ensures 100% compatibility with custom nodes
+        (such as models/LLM, pulid, insightface, sams) that hardcode ComfyUI/models/<subdir> paths.
+        """
+        if os.name == "nt" or not settings_manager.gdrive_available:
+            return 0
+        if not settings_manager.get_all().get("enable_gdrive_models", True):
+            return 0
+
+        gdrive_models_root = settings_manager.gdrive_hub_dir / "models"
+        if not gdrive_models_root.exists():
+            return 0
+
+        linked_count = 0
+        local_models_root = COMFY_DIR / "models"
+        local_models_root.mkdir(parents=True, exist_ok=True)
+
+        for g_sub in gdrive_models_root.iterdir():
+            if not g_sub.is_dir() or g_sub.name.startswith("."):
+                continue
+            l_sub = local_models_root / g_sub.name
+            l_sub.mkdir(parents=True, exist_ok=True)
+
+            # Clean broken symlinks inside local subdir
+            for existing_local in l_sub.iterdir():
+                if existing_local.is_symlink() and not existing_local.exists():
+                    try:
+                        existing_local.unlink()
+                    except OSError:
+                        pass
+
+            for item in g_sub.iterdir():
+                if item.name.startswith(".") or item.name.endswith(".aria2"):
+                    continue
+                dest_link = l_sub / item.name
+                if dest_link.exists() or dest_link.is_symlink():
+                    continue
+                try:
+                    os.symlink(str(item), str(dest_link), target_is_directory=item.is_dir())
+                    linked_count += 1
+                except OSError:
+                    pass
+        return linked_count
 
     def _sync_workflows_link(self, local_wf: Path, gdrive_wf: Path) -> None:
         """On Linux/Colab, bridge ComfyUI's native user/default/workflows folder directly into Google Drive."""

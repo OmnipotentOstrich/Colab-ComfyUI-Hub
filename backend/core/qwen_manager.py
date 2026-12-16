@@ -558,15 +558,37 @@ class QwenDeploymentManager:
         return {"unloaded": freed_models}
 
     # ---------- Status & Model Inventory ----------
+    def _all_qwen_roots(self) -> List[Path]:
+        """Return active Qwen root first, plus the other storage root (e.g. Google Drive) so saved models are always discovered on 2nd boot."""
+        primary = self.get_qwen_root_dir()
+        roots = [primary]
+        if settings_manager.gdrive_available:
+            gd_root = settings_manager.gdrive_hub_dir / "qwen_models"
+            if gd_root.exists() and gd_root.resolve() != primary.resolve():
+                roots.append(gd_root)
+        local_root = RUNTIME_STATE_DIR / "qwen_models"
+        if local_root.exists() and all(local_root.resolve() != r.resolve() for r in roots):
+            roots.append(local_root)
+        return roots
+
     def _load_registered_hf_models(self) -> List[Dict[str, Any]]:
-        reg = self._hf_registry_path()
-        if not reg.exists():
-            return []
-        try:
-            data = json.loads(reg.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        merged: List[Dict[str, Any]] = []
+        seen = set()
+        for root in self._all_qwen_roots():
+            reg = root / "registered_hf_models.json"
+            if not reg.exists():
+                continue
+            try:
+                data = json.loads(reg.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    for item in data:
+                        name = item.get("name")
+                        if name and name not in seen and Path(item.get("model_path", "")).exists():
+                            merged.append(item)
+                            seen.add(name)
+            except Exception:
+                pass
+        return merged
 
     def _save_registered_hf_models(self, items: List[Dict[str, Any]]) -> None:
         self._hf_registry_path().write_text(
@@ -575,14 +597,64 @@ class QwenDeploymentManager:
         )
 
     def _load_registered_llamacpp_models(self) -> List[Dict[str, Any]]:
-        reg = self._llamacpp_registry_path()
-        if not reg.exists():
-            return []
-        try:
-            data = json.loads(reg.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        merged: List[Dict[str, Any]] = []
+        seen = set()
+        for root in self._all_qwen_roots():
+            reg = root / "registered_llamacpp_models.json"
+            if not reg.exists():
+                continue
+            try:
+                data = json.loads(reg.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    for item in data:
+                        name = item.get("name")
+                        if name and name not in seen and Path(item.get("entry_shard_path", "")).exists():
+                            merged.append(item)
+                            seen.add(name)
+            except Exception:
+                pass
+
+            # Also auto-discover any gguf_bundles/<alias>/*.gguf folders saved on Google Drive even if registry JSON was reset!
+            bundles_dir = root / "gguf_bundles"
+            if bundles_dir.exists():
+                for bfolder in sorted(bundles_dir.iterdir()):
+                    if not bfolder.is_dir():
+                        continue
+                    auto_name = f"gguf:{bfolder.name}"
+                    if auto_name in seen:
+                        continue
+                    ggufs = sorted(bfolder.glob("*.gguf"))
+                    if not ggufs:
+                        continue
+                    mmproj_candidates = [str(g) for g in ggufs if "mmproj" in g.name.lower()]
+                    lora_candidates = [str(g) for g in ggufs if "lora" in g.name.lower() and str(g) not in mmproj_candidates]
+                    shard_candidates = [str(g) for g in ggufs if str(g) not in mmproj_candidates and str(g) not in lora_candidates]
+                    if not shard_candidates:
+                        continue
+                    entry_s = shard_candidates[0]
+                    for sp in shard_candidates:
+                        if re.search(r"-0*1-of-0*\d+\.gguf$", sp, re.IGNORECASE):
+                            entry_s = sp
+                            break
+                    t_bytes = sum(g.stat().st_size for g in ggufs)
+                    merged.append(
+                        {
+                            "name": auto_name,
+                            "bundle_dir": str(bfolder),
+                            "entry_shard_path": entry_s,
+                            "shard_paths": shard_candidates,
+                            "lora_paths": lora_candidates,
+                            "mmproj_path": mmproj_candidates[0] if mmproj_candidates else None,
+                            "ctx_size": 131072,
+                            "n_gpu_layers": 99,
+                            "flash_attn": True,
+                            "kv_cache_type": "q8_0",
+                            "extra_args": "",
+                            "size_gb": round(t_bytes / (1024 ** 3), 2),
+                        }
+                    )
+                    seen.add(auto_name)
+        return merged
 
     def _save_registered_llamacpp_models(self, items: List[Dict[str, Any]]) -> None:
         self._llamacpp_registry_path().write_text(

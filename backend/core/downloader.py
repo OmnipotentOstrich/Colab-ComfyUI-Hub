@@ -207,6 +207,8 @@ class ModelDownloadManager:
                 subdir = subdir_entry.name
                 # Also recognize LLM/VLM folder-based HuggingFace repos containing config.json
                 for child in sorted(subdir_entry.iterdir(), key=lambda p: p.name.lower()):
+                    if location == "local" and child.is_symlink():
+                        continue
                     if child.is_dir() and ((child / "config.json").exists() or (child / "model_index.json").exists()):
                         dir_bytes = storage_manager._dir_size_bytes(child)
                         results.append(
@@ -221,6 +223,11 @@ class ModelDownloadManager:
                             }
                         )
                 for fpath in sorted(subdir_entry.rglob("*")):
+                    if location == "local" and (
+                        fpath.is_symlink()
+                        or any(p.is_symlink() for p in fpath.parents if p != subdir_entry and str(p).startswith(str(subdir_entry)))
+                    ):
+                        continue
                     if not fpath.is_file():
                         continue
                     # Skip individual weight files already summarized under a HF model directory
@@ -260,14 +267,19 @@ class ModelDownloadManager:
             if (location == "gdrive" and settings_manager.gdrive_available)
             else (COMFY_DIR / "models" / clean_sub)
         ).resolve()
-        target = (base / clean_fname).resolve()
-        if not str(target).startswith(str(base)):
+        target = base / clean_fname
+        if not str(target.resolve()).startswith(str(base)) and not target.is_symlink():
             raise ValueError("非法的模型文件路径")
-        if target.exists():
-            if target.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
-            else:
+        if target.exists() or target.is_symlink():
+            if target.is_symlink() or target.is_file():
                 target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            # If deleted from gdrive, also clean up any local symlink pointing to it
+            if location == "gdrive":
+                local_link = COMFY_DIR / "models" / clean_sub / clean_fname
+                if local_link.is_symlink():
+                    local_link.unlink(missing_ok=True)
             return True
         return False
 
@@ -431,6 +443,8 @@ class ModelDownloadManager:
                 task.speed_text = "已完成"
                 task.eta_text = "0s"
                 task.finished_at = time.time()
+                if task.target_location == "gdrive":
+                    storage_manager.sync_gdrive_models_symlinks()
             except Exception as exc:
                 if task._cancel_flag:
                     task.status = "cancelled"

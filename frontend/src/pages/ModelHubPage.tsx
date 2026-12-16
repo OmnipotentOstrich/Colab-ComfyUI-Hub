@@ -58,7 +58,30 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
   ]);
   const [selectedCat, setSelectedCat] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [targetLoc, setTargetLoc] = useState<'local' | 'gdrive'>('local');
+  const [targetLoc, setTargetLoc] = useState<'local' | 'gdrive'>(
+    settings?.default_download_target === 'gdrive' && settings?.gdrive_mounted ? 'gdrive' : 'local'
+  );
+
+  useEffect(() => {
+    if (settings?.default_download_target === 'gdrive' && settings.gdrive_mounted) {
+      setTargetLoc('gdrive');
+    } else if (settings?.default_download_target === 'local') {
+      setTargetLoc('local');
+    }
+  }, [settings?.default_download_target, settings?.gdrive_mounted]);
+
+  const handleChangeTargetLoc = async (loc: 'local' | 'gdrive') => {
+    setTargetLoc(loc);
+    try {
+      await apiFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ default_download_target: loc }),
+      });
+      onRefreshOverview();
+    } catch {
+      // ignore
+    }
+  };
 
   // Direct URL download form
   const [customUrl, setCustomUrl] = useState('');
@@ -261,7 +284,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
           <div className="inline-flex rounded-lg bg-[#0a0d14] p-1 border border-white/[0.08]">
             <button
               type="button"
-              onClick={() => setTargetLoc('local')}
+              onClick={() => handleChangeTargetLoc('local')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                 targetLoc === 'local'
                   ? 'bg-indigo-600 text-white'
@@ -274,7 +297,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
             <button
               type="button"
               disabled={!settings?.gdrive_mounted}
-              onClick={() => setTargetLoc('gdrive')}
+              onClick={() => handleChangeTargetLoc('gdrive')}
               title={settings?.gdrive_mounted ? '直接下载并持久化到 Google Drive' : '当前未挂载 Google Drive'}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors disabled:opacity-40 ${
                 targetLoc === 'gdrive'
