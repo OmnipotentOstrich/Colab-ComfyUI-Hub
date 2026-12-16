@@ -145,7 +145,7 @@ class ComfyProcessManager:
                             seen.add(conn.pid)
                         except (psutil.NoSuchProcess, psutil.AccessDenied):
                             pass
-            except (psutil.AccessDenied, OSError):
+            except Exception:
                 pass
 
         for p in targets:

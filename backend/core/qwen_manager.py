@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, Generator, List, Optional
 
 import httpx
+import psutil
 
 from backend.core.comfy_manager import comfy_manager
 from backend.core.config import (
@@ -543,6 +544,96 @@ class QwenDeploymentManager:
 
         raise RuntimeError("Ollama 服务启动超时，请检查日志")
 
+    @staticmethod
+    def _find_external_procs(match_substrings: List[str], port: Optional[int] = None) -> List[psutil.Process]:
+        my_pid = os.getpid()
+        found: List[psutil.Process] = []
+        seen: set[int] = set()
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                pid = proc.info["pid"]
+                if pid == my_pid or pid in seen:
+                    continue
+                name_str = (proc.info.get("name") or "").lower()
+                cmd_list = proc.info.get("cmdline") or []
+                cmd_str = " ".join(cmd_list)
+                if any(sub.lower() in name_str or sub in cmd_str for sub in match_substrings):
+                    found.append(proc)
+                    seen.add(pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+        if not found and port is not None:
+            try:
+                for conn in psutil.net_connections(kind="inet"):
+                    if conn.laddr and conn.laddr.port == port and conn.pid and conn.pid != my_pid and conn.pid not in seen:
+                        try:
+                            found.append(psutil.Process(conn.pid))
+                            seen.add(conn.pid)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+            except Exception:
+                pass
+        return found
+
+    @classmethod
+    def _kill_external_procs(cls, match_substrings: List[str], port: Optional[int] = None, timeout: float = 5.0) -> int:
+        targets = cls._find_external_procs(match_substrings, port=port)
+        for p in targets:
+            try:
+                p.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if targets:
+            _, alive = psutil.wait_procs(targets, timeout=timeout)
+            for p in alive:
+                try:
+                    p.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        return len(targets)
+
+    def _detect_running_llama_entry_path(self) -> Optional[str]:
+        """Recover active llama-server -m <path> across Hub hot-restarts."""
+        for p in self._find_external_procs(["llama-server"], port=LLAMA_SERVER_PORT):
+            try:
+                cmdline = p.cmdline()
+                for idx, tok in enumerate(cmdline):
+                    if tok in ("-m", "--model") and idx + 1 < len(cmdline):
+                        return cmdline[idx + 1]
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return None
+
+    @staticmethod
+    def _query_pids_vram_gb(pids: set[int]) -> Optional[float]:
+        if not pids:
+            return None
+        smi = shutil.which("nvidia-smi")
+        if not smi:
+            return None
+        try:
+            res = subprocess.run(
+                [smi, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            if res.returncode != 0:
+                return None
+            total_mb = 0.0
+            for ln in res.stdout.strip().splitlines():
+                parts = [x.strip() for x in ln.split(",")]
+                if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) in pids:
+                    try:
+                        total_mb += float(parts[1])
+                    except ValueError:
+                        pass
+            return round(total_mb / 1024.0, 2) if total_mb > 0 else None
+        except Exception:
+            return None
+
     def stop_all_services(self) -> Dict[str, Any]:
         self.unload_vram()
         with self._lock:
@@ -558,6 +649,8 @@ class QwenDeploymentManager:
                     proc.kill()
                 except Exception:
                     pass
+        if self._is_local_port_open(OLLAMA_PORT):
+            self._kill_external_procs(["ollama"], port=OLLAMA_PORT, timeout=4.0)
         self.log("已停止独立 Qwen / Ollama 后台服务。")
         return self.get_status()
 
@@ -607,6 +700,9 @@ class QwenDeploymentManager:
                 except Exception:
                     pass
             freed_models.append("Transformers 原生进程")
+        elif self._is_local_port_open(HF_WORKER_PORT):
+            if self._kill_external_procs(["hf_worker.py"], port=HF_WORKER_PORT, timeout=4.0) > 0:
+                freed_models.append("Transformers 驻留进程")
 
         if llama_proc and llama_proc.poll() is None:
             try:
@@ -618,6 +714,12 @@ class QwenDeploymentManager:
                 except Exception:
                     pass
             freed_models.append(unloaded_llama_name or "llama-server 进程")
+
+        # Also clean up any inherited/orphaned llama-server process kept alive across Hub restarts
+        if self._is_local_port_open(LLAMA_SERVER_PORT):
+            if self._kill_external_procs(["llama-server"], port=LLAMA_SERVER_PORT, timeout=5.0) > 0:
+                if (unloaded_llama_name or "llama-server 进程") not in freed_models:
+                    freed_models.append(unloaded_llama_name or "llama-server 驻留进程")
 
         if freed_models:
             self.log(f"已从 GPU 显存卸载模型: {', '.join(freed_models)}")
@@ -810,14 +912,37 @@ class QwenDeploymentManager:
 
         # Direct llama.cpp (llama-server) multi-shard + LoRA + mmproj GGUF bundles
         llama_ready = self.is_llama_server_ready()
-        gpu_vram_gb = 0.0
-        if llama_ready:
-            gpu_vram_gb = float(probe_gpu().get("vram_used_gb") or 0.0)
+        llama_procs = self._find_external_procs(["llama-server"], port=LLAMA_SERVER_PORT) if llama_ready else []
+        if llama_ready and not self._active_llama_model:
+            running_entry = self._detect_running_llama_entry_path()
+            if running_entry:
+                norm_running = str(Path(running_entry).resolve()) if Path(running_entry).exists() else running_entry
+                for cand in self._load_registered_llamacpp_models():
+                    ep = cand.get("entry_shard_path") or ""
+                    norm_ep = str(Path(ep).resolve()) if ep and Path(ep).exists() else ep
+                    if norm_ep and norm_ep == norm_running:
+                        self._active_llama_model = cand["name"]
+                        break
 
-        for item in self._load_registered_llamacpp_models():
+        llama_vram_gb = 0.0
+        if llama_ready:
+            measured = self._query_pids_vram_gb({p.pid for p in llama_procs})
+            llama_vram_gb = measured if measured is not None else float(probe_gpu().get("vram_used_gb") or 0.0)
+
+        registered_ggufs = self._load_registered_llamacpp_models()
+        matched_any_llama = False
+        for item in registered_ggufs:
             mname = item["name"]
-            is_loaded = bool(llama_ready and self._active_llama_model == mname)
-            est_vram = gpu_vram_gb if (is_loaded and gpu_vram_gb > 0) else (float(item.get("size_gb") or 0.0) if is_loaded else 0.0)
+            is_loaded = bool(
+                llama_ready
+                and (
+                    self._active_llama_model == mname
+                    or (not self._active_llama_model and len(registered_ggufs) == 1)
+                )
+            )
+            if is_loaded:
+                matched_any_llama = True
+            est_vram = llama_vram_gb if (is_loaded and llama_vram_gb > 0) else (float(item.get("size_gb") or 0.0) if is_loaded else 0.0)
             installed_models.append(
                 {
                     "name": mname,
@@ -833,9 +958,13 @@ class QwenDeploymentManager:
                 }
             )
 
+        total_loaded_vram = sum(m["vram_gb"] for m in installed_models if m["loaded_in_vram"])
+        if llama_ready and not matched_any_llama and llama_vram_gb > 0:
+            total_loaded_vram += llama_vram_gb
+
         return {
             "installed": installed_models,
-            "loaded_vram_total_gb": round(sum(m["vram_gb"] for m in installed_models if m["loaded_in_vram"]), 2),
+            "loaded_vram_total_gb": round(total_loaded_vram, 2),
         }
 
     def get_status(self) -> Dict[str, Any]:

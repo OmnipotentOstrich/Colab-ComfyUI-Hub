@@ -184,7 +184,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
         {/* Right: Active Downloads, Qwen VRAM Pill & ComfyUI Quick Controls */}
         <div className="flex items-center gap-2.5">
           {qwen && (qwen.loaded_vram_total_gb > 0 || qwen.ollama_ready || qwen.llama_server_ready) && (
-            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-500/12 border border-violet-400/25 text-xs">
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-500/12 border border-violet-400/25 text-xs">
               <button
                 type="button"
                 onClick={() => onNavigate('qwen')}
@@ -192,18 +192,23 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
               >
                 <Bot className="w-3.5 h-3.5 text-violet-400" />
                 <span>
-                  Qwen {qwen.loaded_vram_total_gb > 0 ? `显存 ${qwen.loaded_vram_total_gb}G` : '引擎就绪'}
+                  Qwen{' '}
+                  {qwen.loaded_vram_total_gb > 0
+                    ? `占显存 ${qwen.loaded_vram_total_gb}G`
+                    : qwen.llama_server_ready
+                    ? '推理驻留中'
+                    : '引擎就绪'}
                 </span>
               </button>
-              {qwen.loaded_vram_total_gb > 0 && onUnloadQwen && (
+              {onUnloadQwen && (qwen.loaded_vram_total_gb > 0 || qwen.llama_server_ready || qwen.ollama_ready) && (
                 <button
                   type="button"
                   onClick={onUnloadQwen}
-                  title="一键从 GPU 显存卸载 Qwen 模型（释放给 ComfyUI）"
-                  className="ml-1 px-1.5 py-0.5 rounded bg-violet-500/20 hover:bg-rose-500/30 text-violet-200 hover:text-rose-200 text-[10px] inline-flex items-center gap-0.5 transition-colors"
+                  title="一键从 GPU 显存卸载 Qwen 模型（释放显存给 ComfyUI）"
+                  className="ml-1 px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/30 text-rose-200 text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
                 >
                   <ZapOff className="w-3 h-3" />
-                  <span>释放</span>
+                  <span>卸载显存</span>
                 </button>
               )}
             </div>

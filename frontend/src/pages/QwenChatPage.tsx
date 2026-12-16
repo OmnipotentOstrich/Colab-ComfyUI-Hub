@@ -795,17 +795,20 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
             {qwenState?.ollama_ready ? 'Ollama 运行中' : 'Ollama 未启动'}
           </span>
 
-          {(qwenState?.loaded_vram_total_gb || 0) > 0 && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleUnloadVram}
-              className="studio-btn-secondary text-xs py-1.5 border-violet-500/30 text-violet-300"
-            >
-              <ZapOff className="w-3.5 h-3.5" />
-              <span>一键释放显存 ({qwenState?.loaded_vram_total_gb} GB)</span>
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleUnloadVram}
+            className="studio-btn-secondary text-xs py-1.5 border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-200"
+          >
+            <ZapOff className="w-3.5 h-3.5 text-rose-400" />
+            <span>
+              一键卸载显存
+              {(qwenState?.loaded_vram_total_gb || 0) > 0
+                ? ` (${qwenState?.loaded_vram_total_gb} GB)`
+                : ''}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -984,14 +987,28 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={loadQwenOverview}
-                className="p-1.5 rounded hover:bg-white/[0.08] text-zinc-400 hover:text-white"
-                title="刷新模型状态"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {((qwenState?.loaded_vram_total_gb || 0) > 0 || qwenState?.llama_server_ready) && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleUnloadVram}
+                    className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 text-xs inline-flex items-center gap-1"
+                    title="释放当前 Qwen 占用的 GPU 显存给 ComfyUI 生图/生视频"
+                  >
+                    <ZapOff className="w-3.5 h-3.5" />
+                    <span>释放显存</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={loadQwenOverview}
+                  className="p-1.5 rounded hover:bg-white/[0.08] text-zinc-400 hover:text-white"
+                  title="刷新模型状态"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
 
             {/* Messages Scroll Area */}
