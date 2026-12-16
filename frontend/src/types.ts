@@ -1,4 +1,4 @@
-export type NavTab = 'dashboard' | 'studio' | 'models' | 'nodes' | 'workspace' | 'gallery';
+export type NavTab = 'dashboard' | 'qwen' | 'studio' | 'models' | 'nodes' | 'workspace' | 'gallery';
 
 export interface GpuTelemetry {
   available: boolean;
@@ -63,8 +63,66 @@ export interface TunnelInfo {
 export interface TunnelsState {
   hub: TunnelInfo;
   comfy: TunnelInfo;
+  qwen?: TunnelInfo;
   local_hub_url: string;
   local_comfy_url: string;
+  local_qwen_api_url?: string;
+}
+
+export interface QwenInstalledModel {
+  name: string;
+  engine: 'ollama' | 'transformers';
+  size_gb: number;
+  loaded_in_vram: boolean;
+  vram_gb: number;
+  vision: boolean;
+  model_path?: string;
+  adapter_path?: string | null;
+}
+
+export interface QwenTask {
+  id: string;
+  title: string;
+  status: 'running' | 'completed' | 'error';
+  progress: number;
+  detail: string;
+  created_at: number;
+}
+
+export interface QwenState {
+  ollama_installed: boolean;
+  ollama_ready: boolean;
+  status: 'stopped' | 'installing' | 'starting' | 'running' | 'error';
+  last_error: string | null;
+  storage_location: 'local' | 'gdrive';
+  storage_dir: string;
+  installed_models: QwenInstalledModel[];
+  loaded_vram_total_gb: number;
+  tasks: QwenTask[];
+}
+
+export interface QwenPreset {
+  id: string;
+  name: string;
+  tag: string;
+  size_gb: number;
+  vram_recommend: string;
+  vision: boolean;
+  thinking: boolean;
+  description: string;
+}
+
+export interface QwenRolePreset {
+  id: string;
+  name: string;
+  system_prompt: string;
+}
+
+export interface QwenChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+  thinking?: string;
+  images?: string[];
 }
 
 export interface ComfyStatus {

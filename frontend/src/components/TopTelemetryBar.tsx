@@ -10,17 +10,21 @@ import {
   Download,
   AlertTriangle,
   Activity,
+  Bot,
+  ZapOff,
 } from 'lucide-react';
-import { ComfyStatus, DownloadTask, NavTab, SystemTelemetry, TunnelsState } from '../types';
+import { ComfyStatus, DownloadTask, NavTab, QwenState, SystemTelemetry, TunnelsState } from '../types';
 
 interface TopTelemetryBarProps {
   telemetry: SystemTelemetry | null;
   comfy: ComfyStatus | null;
+  qwen?: QwenState | null;
   tunnels: TunnelsState | null;
   downloads: DownloadTask[];
   onStartComfy: () => void;
   onStopComfy: () => void;
   onRestartComfy: () => void;
+  onUnloadQwen?: () => void;
   onNavigate: (tab: NavTab) => void;
   busyAction: boolean;
 }
@@ -46,11 +50,13 @@ const MiniBar: React.FC<{ percent: number; alert?: 'ok' | 'warning' | 'critical'
 export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   telemetry,
   comfy,
+  qwen,
   tunnels,
   downloads,
   onStartComfy,
   onStopComfy,
   onRestartComfy,
+  onUnloadQwen,
   onNavigate,
   busyAction,
 }) => {
@@ -175,8 +181,34 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           </div>
         </div>
 
-        {/* Right: Active Downloads Indicator & ComfyUI Quick Controls */}
+        {/* Right: Active Downloads, Qwen VRAM Pill & ComfyUI Quick Controls */}
         <div className="flex items-center gap-2.5">
+          {qwen && (qwen.loaded_vram_total_gb > 0 || qwen.ollama_ready) && (
+            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-500/12 border border-violet-400/25 text-xs">
+              <button
+                type="button"
+                onClick={() => onNavigate('qwen')}
+                className="inline-flex items-center gap-1.5 text-violet-200 hover:text-white font-medium"
+              >
+                <Bot className="w-3.5 h-3.5 text-violet-400" />
+                <span>
+                  Qwen {qwen.loaded_vram_total_gb > 0 ? `显存 ${qwen.loaded_vram_total_gb}G` : '引擎就绪'}
+                </span>
+              </button>
+              {qwen.loaded_vram_total_gb > 0 && onUnloadQwen && (
+                <button
+                  type="button"
+                  onClick={onUnloadQwen}
+                  title="一键从 GPU 显存卸载 Qwen 模型（释放给 ComfyUI）"
+                  className="ml-1 px-1.5 py-0.5 rounded bg-violet-500/20 hover:bg-rose-500/30 text-violet-200 hover:text-rose-200 text-[10px] inline-flex items-center gap-0.5 transition-colors"
+                >
+                  <ZapOff className="w-3 h-3" />
+                  <span>释放</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {activeDownloads.length > 0 && (
             <button
               type="button"

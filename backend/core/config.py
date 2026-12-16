@@ -29,8 +29,11 @@ GDRIVE_FOLDER_NAME: str = os.environ.get("HUB_GDRIVE_FOLDER", "ComfyUI_Hub").str
 
 # Ports
 HUB_PORT: int = int(os.environ.get("HUB_PORT", "8000"))
+QWEN_API_PORT: int = int(os.environ.get("QWEN_API_PORT", "8001"))
 COMFY_PORT: int = int(os.environ.get("COMFY_PORT", "8188"))
 COMFY_HOST: str = os.environ.get("COMFY_HOST", "127.0.0.1")
+OLLAMA_PORT: int = int(os.environ.get("OLLAMA_PORT", "11434"))
+HF_WORKER_PORT: int = int(os.environ.get("HF_WORKER_PORT", "11435"))
 
 # Runtime status file (read by Colab .ipynb launcher to display URL & PIN)
 RUNTIME_STATE_DIR: Path = WORKSPACE_ROOT / ".comfy_hub"
@@ -47,6 +50,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "enable_gdrive_nodes": True,
     "auto_start_tunnel": IS_COLAB,
     "default_download_target": "local",  # local (Colab fast disk) | gdrive
+    "qwen_storage_location": "local",  # local | gdrive
+    "qwen_api_key": "",
+    "qwen_api_require_key": True,
 }
 
 
@@ -110,6 +116,9 @@ class SettingsManager:
             data["hf_token_preview"] = f"{hf[:4]}...{hf[-4:]}" if len(hf) > 8 else ("已配置" if hf else "")
             data["has_civitai_token"] = bool(civ)
             data["civitai_token_preview"] = f"{civ[:4]}...{civ[-4:]}" if len(civ) > 8 else ("已配置" if civ else "")
+            if not self._cache.get("qwen_api_key"):
+                self._cache["qwen_api_key"] = f"sk-colab-{secrets.token_hex(12)}"
+            data["qwen_api_key"] = self._cache["qwen_api_key"]
             data["gdrive_mounted"] = self.gdrive_available
             data["gdrive_hub_path"] = str(self.gdrive_hub_dir) if self.gdrive_available else ""
             return data

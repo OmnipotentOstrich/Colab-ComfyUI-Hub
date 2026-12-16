@@ -20,12 +20,16 @@ import { apiFetch, withAuthUrl } from '../services/api';
 interface QuickStudioPageProps {
   comfy: ComfyStatus | null;
   latestJobEvent: StudioJob | null;
+  incomingPrompt?: string | null;
+  onConsumeIncomingPrompt?: () => void;
   notify: (msg: string, type?: 'success' | 'error') => void;
 }
 
 export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
   comfy,
   latestJobEvent,
+  incomingPrompt,
+  onConsumeIncomingPrompt,
   notify,
 }) => {
   const [apps, setApps] = useState<QuickApp[]>([]);
@@ -73,6 +77,20 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
   useEffect(() => {
     loadApps();
   }, []);
+
+  useEffect(() => {
+    if (incomingPrompt && apps.length > 0) {
+      const targetApp = apps.find((a) => a.id === selectedAppId) || apps[0];
+      const posField =
+        targetApp.fields.find((f) => f.field_type === 'textarea' && f.label.includes('正向')) ||
+        targetApp.fields.find((f) => f.field_type === 'textarea');
+      if (posField) {
+        setFormValues((prev) => ({ ...prev, [posField.key]: incomingPrompt }));
+        notify('已将 Qwen 生成的提示词自动填入正向提示词框！');
+      }
+      if (onConsumeIncomingPrompt) onConsumeIncomingPrompt();
+    }
+  }, [incomingPrompt, apps, selectedAppId]);
 
   useEffect(() => {
     if (latestJobEvent && (!activeJob || latestJobEvent.prompt_id === activeJob.prompt_id)) {

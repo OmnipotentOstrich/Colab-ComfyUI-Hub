@@ -42,6 +42,7 @@ export const LogTerminal: React.FC<LogTerminalProps> = ({
             {[
               { id: 'all', label: '全部' },
               { id: 'comfy', label: 'ComfyUI' },
+              { id: 'qwen', label: 'Qwen引擎' },
               { id: 'deploy', label: '环境部署' },
               { id: 'nodes', label: '插件' },
             ].map((tab) => (

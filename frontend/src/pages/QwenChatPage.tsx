@@ -1,0 +1,1531 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Bot,
+  Send,
+  StopCircle,
+  Plus,
+  Trash2,
+  ImagePlus,
+  Sparkles,
+  Copy,
+  Check,
+  ZapOff,
+  HardDrive,
+  Cloud,
+  Globe,
+  Key,
+  RefreshCw,
+  Rocket,
+  ChevronDown,
+  ChevronRight,
+  BrainCircuit,
+  MessageSquare,
+  Boxes,
+  X,
+} from 'lucide-react';
+import {
+  LogEntry,
+  QwenChatMessage,
+  QwenPreset,
+  QwenRolePreset,
+  QwenState,
+  TunnelInfo,
+} from '../types';
+import { apiFetch, getStoredToken } from '../services/api';
+import { LogTerminal } from '../components/LogTerminal';
+
+interface QwenChatPageProps {
+  liveQwenState: QwenState | null;
+  logs: LogEntry[];
+  onClearLogs: () => void;
+  onSendPromptToStudio: (promptText: string) => void;
+  onRefreshOverview: () => void;
+  notify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+interface SessionMeta {
+  id: string;
+  title: string;
+  model: string;
+  updated_at: number;
+  message_count: number;
+}
+
+function splitInlineThinking(rawContent: string, explicitThinking?: string): {
+  thinking: string;
+  answer: string;
+} {
+  let thinking = explicitThinking || '';
+  let answer = rawContent || '';
+  const openIdx = answer.indexOf('<think>');
+  if (openIdx !== -1) {
+    const closeIdx = answer.indexOf('</think>');
+    if (closeIdx !== -1 && closeIdx > openIdx) {
+      const extracted = answer.slice(openIdx + 7, closeIdx).trim();
+      thinking = [thinking, extracted].filter(Boolean).join('\n');
+      answer = (answer.slice(0, openIdx) + answer.slice(closeIdx + 8)).trim();
+    } else {
+      // Still streaming inside <think>...
+      const extracted = answer.slice(openIdx + 7).trim();
+      thinking = [thinking, extracted].filter(Boolean).join('\n');
+      answer = answer.slice(0, openIdx).trim();
+    }
+  }
+  return { thinking, answer };
+}
+
+function extractBestPromptForStudio(content: string): string {
+  const { answer } = splitInlineThinking(content);
+  const codeMatches = [...answer.matchAll(/```(?:[a-zA-Z]*)\n([\s\S]*?)```/g)];
+  if (codeMatches.length > 0) {
+    return codeMatches[codeMatches.length - 1][1].trim();
+  }
+  return answer.trim();
+}
+
+export const QwenChatPage: React.FC<QwenChatPageProps> = ({
+  liveQwenState,
+  logs,
+  onClearLogs,
+  onSendPromptToStudio,
+  onRefreshOverview,
+  notify,
+}) => {
+  const [subTab, setSubTab] = useState<'chat' | 'deploy' | 'api'>('chat');
+  const [qwenState, setQwenState] = useState<QwenState | null>(liveQwenState);
+  const [presets, setPresets] = useState<QwenPreset[]>([]);
+  const [roles, setRoles] = useState<QwenRolePreset[]>([]);
+  const [tunnel, setTunnel] = useState<TunnelInfo | null>(null);
+  const [localApiUrl, setLocalApiUrl] = useState('http://127.0.0.1:8001/v1');
+  const [apiKey, setApiKey] = useState('');
+  const [apiRequireKey, setApiRequireKey] = useState(true);
+  const [gdriveMounted, setGdriveMounted] = useState(false);
+
+  // Chat state
+  const [sessions, setSessions] = useState<SessionMeta[]>([]);
+  const [currentSessionId, setCurrentSessionId] = useState<string>('');
+  const [selectedModel, setSelectedModel] = useState<string>('');
+  const [systemPrompt, setSystemPrompt] = useState<string>(
+    '你是一个专业、准确、友好的 AI 助手，请用清晰有条理的中文回答用户问题。'
+  );
+  const [messages, setMessages] = useState<QwenChatMessage[]>([]);
+  const [inputText, setInputText] = useState('');
+  const [pendingImages, setPendingImages] = useState<string[]>([]);
+  const [streaming, setStreaming] = useState(false);
+  const [temperature, setTemperature] = useState(0.7);
+  const [maxTokens, setMaxTokens] = useState(2048);
+  const [numCtx, setNumCtx] = useState(8192);
+  const [enableThinking, setEnableThinking] = useState(true);
+  const [expandedThinks, setExpandedThinks] = useState<Record<number, boolean>>({});
+  const [copiedId, setCopiedId] = useState('');
+
+  // Custom HF Import state
+  const [hfRepoInput, setHfRepoInput] = useState('');
+  const [hfAliasInput, setHfAliasInput] = useState('');
+  const [hfAdapterInput, setHfAdapterInput] = useState('');
+  const [hfImportMode, setHfImportMode] = useState<
+    'ollama_auto' | 'ollama_q8_0' | 'ollama_q4_K_M' | 'transformers'
+  >('ollama_auto');
+  const [hfLoad4Bit, setHfLoad4Bit] = useState(false);
+  const [hfCustomSys, setHfCustomSys] = useState('');
+  const [quickOllamaTag, setQuickOllamaTag] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const imgInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadQwenOverview = async () => {
+    try {
+      const res = await apiFetch<{
+        state: QwenState;
+        catalog: { presets: QwenPreset[]; roles: QwenRolePreset[] };
+        tunnel: TunnelInfo;
+        local_api_url: string;
+        api_key: string;
+        api_require_key: boolean;
+        gdrive_mounted: boolean;
+      }>('/api/qwen/overview');
+      setQwenState(res.state);
+      setPresets(res.catalog.presets || []);
+      setRoles(res.catalog.roles || []);
+      setTunnel(res.tunnel);
+      setLocalApiUrl(res.local_api_url);
+      setApiKey(res.api_key);
+      setApiRequireKey(res.api_require_key);
+      setGdriveMounted(res.gdrive_mounted);
+
+      const inst = res.state.installed_models || [];
+      if (inst.length > 0 && (!selectedModel || !inst.some((m) => m.name === selectedModel))) {
+        setSelectedModel(inst[0].name);
+      } else if (inst.length === 0 && subTab === 'chat' && !res.state.ollama_ready) {
+        setSubTab('deploy');
+      }
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const loadSessions = async () => {
+    try {
+      const res = await apiFetch<{ sessions: SessionMeta[] }>('/api/qwen/sessions');
+      setSessions(res.sessions);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    loadQwenOverview();
+    loadSessions();
+  }, []);
+
+  useEffect(() => {
+    if (liveQwenState) {
+      setQwenState(liveQwenState);
+      const inst = liveQwenState.installed_models || [];
+      if (inst.length > 0 && !selectedModel) {
+        setSelectedModel(inst[0].name);
+      }
+    }
+  }, [liveQwenState]);
+
+  // Poll tasks while running
+  const hasRunningTask = (qwenState?.tasks || []).some((t) => t.status === 'running');
+  useEffect(() => {
+    if (!hasRunningTask) return;
+    const t = window.setInterval(loadQwenOverview, 2000);
+    return () => window.clearInterval(t);
+  }, [hasRunningTask]);
+
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [messages]);
+
+  const copyToClipboard = (id: string, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(''), 1800);
+  };
+
+  const handleAttachImages = (files: FileList | File[]) => {
+    Array.from(files).forEach((file) => {
+      if (!file.type.startsWith('image/')) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setPendingImages((prev) => [...prev, reader.result as string]);
+        }
+      };
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handleNewChat = () => {
+    setCurrentSessionId('');
+    setMessages([]);
+    setPendingImages([]);
+  };
+
+  const handleSelectSession = async (id: string) => {
+    try {
+      const res = await apiFetch<{
+        session: {
+          id: string;
+          model: string;
+          system_prompt: string;
+          messages: QwenChatMessage[];
+        };
+      }>(`/api/qwen/sessions/${id}`);
+      setCurrentSessionId(res.session.id);
+      setMessages(res.session.messages || []);
+      if (res.session.system_prompt !== undefined) {
+        setSystemPrompt(res.session.system_prompt);
+      }
+      if (res.session.model) {
+        setSelectedModel(res.session.model);
+      }
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    await apiFetch(`/api/qwen/sessions/${id}`, { method: 'DELETE' });
+    if (currentSessionId === id) {
+      handleNewChat();
+    }
+    loadSessions();
+  };
+
+  const persistSession = async (updatedMessages: QwenChatMessage[], sid?: string) => {
+    try {
+      const res = await apiFetch<{ session: { id: string } }>('/api/qwen/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: sid || currentSessionId || undefined,
+          model: selectedModel,
+          system_prompt: systemPrompt,
+          messages: updatedMessages,
+        }),
+      });
+      setCurrentSessionId(res.session.id);
+      loadSessions();
+    } catch {
+      // ignore background save failure
+    }
+  };
+
+  const handleSendMessage = async () => {
+    if ((!inputText.trim() && pendingImages.length === 0) || streaming) return;
+    if (!selectedModel) {
+      notify('请先选择或部署一个 Qwen 模型！', 'error');
+      setSubTab('deploy');
+      return;
+    }
+
+    const userMsg: QwenChatMessage = {
+      role: 'user',
+      content: inputText.trim(),
+      images: pendingImages.length > 0 ? [...pendingImages] : undefined,
+    };
+    const nextHistory: QwenChatMessage[] = [...messages, userMsg];
+    const assistantPlaceholder: QwenChatMessage = { role: 'assistant', content: '', thinking: '' };
+    setMessages([...nextHistory, assistantPlaceholder]);
+    setInputText('');
+    setPendingImages([]);
+    setStreaming(true);
+
+    const payloadMessages: QwenChatMessage[] = [];
+    if (systemPrompt.trim()) {
+      payloadMessages.push({ role: 'system', content: systemPrompt.trim() });
+    }
+    payloadMessages.push(...nextHistory);
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    let accContent = '';
+    let accThinking = '';
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const tok = getStoredToken();
+      if (tok) headers['Authorization'] = `Bearer ${tok}`;
+
+      const resp = await fetch('/api/qwen/chat', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          model: selectedModel,
+          messages: payloadMessages,
+          temperature,
+          max_tokens: maxTokens,
+          num_ctx: numCtx,
+          enable_thinking: enableThinking,
+        }),
+      });
+
+      if (!resp.ok || !resp.body) {
+        throw new Error(`对话请求失败 (HTTP ${resp.status})`);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const frame = JSON.parse(line);
+          if (frame.error) {
+            throw new Error(frame.error);
+          }
+          if (frame.thinking) accThinking += frame.thinking;
+          if (frame.content) accContent += frame.content;
+
+          setMessages((prev) => {
+            const copy = [...prev];
+            copy[copy.length - 1] = {
+              role: 'assistant',
+              content: accContent,
+              thinking: accThinking || undefined,
+            };
+            return copy;
+          });
+        }
+      }
+
+      const finalMessages: QwenChatMessage[] = [
+        ...nextHistory,
+        {
+          role: 'assistant',
+          content: accContent,
+          thinking: accThinking || undefined,
+        },
+      ];
+      setMessages(finalMessages);
+      await persistSession(finalMessages);
+      onRefreshOverview();
+    } catch (err: any) {
+      if (err.name !== 'AbortError') {
+        notify(err.message || '生成回复出错', 'error');
+        setMessages((prev) => {
+          const copy = [...prev];
+          copy[copy.length - 1] = {
+            role: 'assistant',
+            content: accContent || `❌ 请求出错: ${err.message}`,
+            thinking: accThinking || undefined,
+          };
+          return copy;
+        });
+      }
+    } finally {
+      setStreaming(false);
+      abortRef.current = null;
+    }
+  };
+
+  // ---------- Engine & Model Deployment Handlers ----------
+  const handleStartEngine = async () => {
+    setBusy(true);
+    try {
+      await apiFetch('/api/qwen/start', { method: 'POST' });
+      notify('正在自动安装/启动独立 Ollama 推理引擎，请留意下方实时日志');
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStopEngine = async () => {
+    setBusy(true);
+    try {
+      await apiFetch('/api/qwen/stop', { method: 'POST' });
+      notify('已停止独立 Qwen / Ollama 引擎并释放显存');
+      loadQwenOverview();
+      onRefreshOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnloadVram = async () => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ unloaded: string[] }>('/api/qwen/unload', { method: 'POST' });
+      notify(
+        res.unloaded.length
+          ? `已从显存卸载: ${res.unloaded.join(', ')}`
+          : '当前无驻留显存的 Qwen 模型'
+      );
+      loadQwenOverview();
+      onRefreshOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSwitchStorage = async (loc: 'local' | 'gdrive') => {
+    setBusy(true);
+    try {
+      await apiFetch('/api/qwen/storage', {
+        method: 'POST',
+        body: JSON.stringify({ location: loc }),
+      });
+      notify(
+        loc === 'gdrive'
+          ? '已切换至 Google Drive 持久化模型库（下次开 Colab 免重新下载）'
+          : '已切换至 Colab 高速临时盘模型库'
+      );
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePullTag = async (tag: string) => {
+    if (!tag.trim()) return;
+    try {
+      await apiFetch('/api/qwen/pull', {
+        method: 'POST',
+        body: JSON.stringify({ tag: tag.trim() }),
+      });
+      setQuickOllamaTag('');
+      notify(`已开始拉取模型: ${tag}`);
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleImportCustomHF = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hfRepoInput.trim()) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/qwen/import-hf', {
+        method: 'POST',
+        body: JSON.stringify({
+          repo_or_path: hfRepoInput.trim(),
+          alias: hfAliasInput.trim() || undefined,
+          adapter_repo_or_path: hfAdapterInput.trim() || undefined,
+          mode: hfImportMode,
+          load_in_4bit: hfLoad4Bit,
+          system_prompt: hfCustomSys,
+        }),
+      });
+      notify('已启动自定义 HuggingFace 微调模型拉取与构建任务！');
+      setHfRepoInput('');
+      setHfAliasInput('');
+      setHfAdapterInput('');
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteModel = async (name: string) => {
+    try {
+      await apiFetch('/api/qwen/models/delete', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      notify(`已删除模型 ${name}`);
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleQwenTunnel = async (
+    action: 'start' | 'stop',
+    provider: 'auto' | 'localhost_run' = 'auto'
+  ) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ tunnel: TunnelInfo }>(`/api/tunnels/${action}`, {
+        method: 'POST',
+        body: JSON.stringify(action === 'start' ? { name: 'qwen', provider } : { name: 'qwen' }),
+      });
+      setTunnel(res.tunnel);
+      notify(action === 'start' ? '正在开启独立 Qwen OpenAI API 公网隧道...' : '已关闭 Qwen 公网隧道');
+      window.setTimeout(loadQwenOverview, 3500);
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateApiKey = async (regenerate = false, toggleRequire?: boolean) => {
+    try {
+      const res = await apiFetch<{ api_key: string; api_require_key: boolean }>(
+        '/api/qwen/api-key',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            regenerate,
+            api_key: !regenerate ? apiKey : undefined,
+            require_key: toggleRequire,
+          }),
+        }
+      );
+      setApiKey(res.api_key);
+      setApiRequireKey(res.api_require_key);
+      notify('OpenAI API 鉴权配置已更新');
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const installedModels = qwenState?.installed_models || [];
+  const publicOpenAiBase = tunnel?.public_url ? `${tunnel.public_url}/v1` : localApiUrl;
+
+  return (
+    <div className="space-y-5">
+      {/* Top Sub-Tab Switcher & Engine Quick Status */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-xl bg-[#111520] p-1 border border-white/[0.08]">
+          <button
+            type="button"
+            onClick={() => setSubTab('chat')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors ${
+              subTab === 'chat' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span>可视化多模态对话</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('deploy')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors ${
+              subTab === 'deploy' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <Boxes className="w-4 h-4" />
+            <span>模型部署 & 自定义 HF 微调导入 ({installedModels.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('api')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors ${
+              subTab === 'api' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <Globe className="w-4 h-4" />
+            <span>独立公网 OpenAI API 网关</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
+              qwenState?.ollama_ready
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                qwenState?.ollama_ready ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-500'
+              }`}
+            />
+            {qwenState?.ollama_ready ? 'Ollama 引擎运行中' : 'Ollama 未启动'}
+          </span>
+
+          {(qwenState?.loaded_vram_total_gb || 0) > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleUnloadVram}
+              className="studio-btn-secondary text-xs py-1.5 border-violet-500/30 text-violet-300"
+            >
+              <ZapOff className="w-3.5 h-3.5" />
+              <span>一键释放显存 ({qwenState?.loaded_vram_total_gb} GB)</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* ==================== TAB 1: CHAT & VISION STUDIO ==================== */}
+      {subTab === 'chat' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Left Sidebar: Sessions & Role/Parameter Settings */}
+          <div className="lg:col-span-3 space-y-4">
+            <div className="studio-card p-4 space-y-3">
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className="studio-btn-primary w-full text-xs py-2"
+              >
+                <Plus className="w-4 h-4" />
+                <span>开启新对话</span>
+              </button>
+
+              <div className="text-[11px] font-semibold text-zinc-400 pt-1">
+                云盘历史会话 ({sessions.length})
+              </div>
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                {sessions.length === 0 ? (
+                  <div className="text-xs text-zinc-600 py-3 text-center">暂无保存的历史会话</div>
+                ) : (
+                  sessions.map((s) => (
+                    <div
+                      key={s.id}
+                      onClick={() => handleSelectSession(s.id)}
+                      className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
+                        currentSessionId === s.id
+                          ? 'bg-indigo-600/20 border border-indigo-500/40 text-white'
+                          : 'hover:bg-white/[0.05] text-zinc-300'
+                      }`}
+                    >
+                      <span className="truncate">{s.title}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteSession(s.id);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Role Presets & Generation Parameters */}
+            <div className="studio-card p-4 space-y-3">
+              <div className="text-xs font-semibold text-white">角色预设与推理参数</div>
+              <div>
+                <label className="block text-[11px] text-zinc-400 mb-1">快捷角色模板</label>
+                <select
+                  onChange={(e) => {
+                    const found = roles.find((r) => r.id === e.target.value);
+                    if (found) setSystemPrompt(found.system_prompt);
+                  }}
+                  className="studio-input w-full text-xs"
+                >
+                  {roles.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-zinc-400 mb-1">
+                  System Prompt (微调模型若需无干预可清空)
+                </label>
+                <textarea
+                  rows={3}
+                  value={systemPrompt}
+                  onChange={(e) => setSystemPrompt(e.target.value)}
+                  placeholder="输入系统级指令..."
+                  className="studio-input w-full text-xs leading-relaxed"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <label className="block text-[11px] text-zinc-400 mb-1">
+                    Temperature ({temperature})
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={temperature}
+                    onChange={(e) => setTemperature(parseFloat(e.target.value))}
+                    className="w-full accent-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-zinc-400 mb-1">Max Tokens</label>
+                  <input
+                    type="number"
+                    value={maxTokens}
+                    onChange={(e) => setMaxTokens(Number(e.target.value) || 2048)}
+                    className="studio-input w-full py-1 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-1">
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enableThinking}
+                    onChange={(e) => setEnableThinking(e.target.checked)}
+                    className="rounded border-white/20 bg-black/40 text-indigo-500"
+                  />
+                  <span>启用 Qwen3 深度思考 (/think)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          {/* Right Main Chat Window */}
+          <div className="lg:col-span-9 studio-card flex flex-col h-[calc(100vh-195px)] min-h-[540px] overflow-hidden">
+            {/* Chat Header: Active Model Picker */}
+            <div className="px-4 py-3 bg-[#0d1018] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
+                <Bot className="w-4 h-4 text-indigo-400 shrink-0" />
+                <span className="text-xs text-zinc-400 shrink-0">当前对话模型:</span>
+                {installedModels.length > 0 ? (
+                  <select
+                    value={selectedModel}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    className="studio-input py-1.5 text-xs font-mono max-w-md flex-1"
+                  >
+                    {installedModels.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.name} ({m.engine === 'transformers' ? 'Transformers 微调直载' : 'Ollama'}
+                        {m.loaded_in_vram ? ` · 显存驻留 ${m.vram_gb}GB` : ''})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('deploy')}
+                    className="text-xs text-amber-300 hover:underline font-medium"
+                  >
+                    尚未部署任何模型，点击前往导入你的 HuggingFace 模型或一键拉取预设 →
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={loadQwenOverview}
+                className="p-1.5 rounded hover:bg-white/[0.08] text-zinc-400 hover:text-white"
+                title="刷新模型状态"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Messages Scroll Area */}
+            <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+              {messages.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center max-w-lg mx-auto space-y-3 text-zinc-500">
+                  <div className="w-12 h-12 rounded-2xl bg-indigo-500/15 border border-indigo-400/25 flex items-center justify-center text-indigo-400">
+                    <BrainCircuit className="w-6 h-6" />
+                  </div>
+                  <h3 className="text-base font-semibold text-zinc-200">
+                    独立 Qwen 对话与多模态工作台
+                  </h3>
+                  <p className="text-xs leading-relaxed">
+                    完全独立于 ComfyUI 运行。你可以直接与自己微调的 HuggingFace Qwen 模型测试对话、上传或粘贴参考图让视觉模型反推绘画 Prompt，并将结果一键送入「简化快捷生图」。
+                  </p>
+                </div>
+              ) : (
+                messages.map((msg, idx) => {
+                  const isUser = msg.role === 'user';
+                  const { thinking, answer } = splitInlineThinking(msg.content, msg.thinking);
+                  const thinkOpen = expandedThinks[idx] ?? true;
+
+                  return (
+                    <div
+                      key={idx}
+                      className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                    >
+                      <div
+                        className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed space-y-2.5 ${
+                          isUser
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-[#171c2b] border border-white/[0.08] text-zinc-100'
+                        }`}
+                      >
+                        {msg.images && msg.images.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {msg.images.map((imgSrc, iIdx) => (
+                              <img
+                                key={iIdx}
+                                src={
+                                  imgSrc.startsWith('data:')
+                                    ? imgSrc
+                                    : `data:image/png;base64,${imgSrc}`
+                                }
+                                alt="attachment"
+                                className="max-h-48 rounded-lg border border-white/20 object-contain"
+                              />
+                            ))}
+                          </div>
+                        )}
+
+                        {!isUser && thinking && (
+                          <div className="bg-black/35 border border-white/[0.07] rounded-xl overflow-hidden text-xs">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedThinks((p) => ({ ...p, [idx]: !thinkOpen }))
+                              }
+                              className="w-full px-3 py-1.5 flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 bg-white/[0.02]"
+                            >
+                              {thinkOpen ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                              <span>💭 深度思考过程</span>
+                            </button>
+                            {thinkOpen && (
+                              <div className="px-3 py-2 text-zinc-400 whitespace-pre-wrap border-t border-white/[0.05] font-mono text-[11px]">
+                                {thinking}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="whitespace-pre-wrap break-words">
+                          {answer || (streaming && idx === messages.length - 1 ? '思考生成中...' : '')}
+                        </div>
+                      </div>
+
+                      {!isUser && answer && (
+                        <div className="flex items-center gap-3 mt-1.5 px-1 text-[11px] text-zinc-400">
+                          <button
+                            type="button"
+                            onClick={() => copyToClipboard(`msg-${idx}`, answer)}
+                            className="inline-flex items-center gap-1 hover:text-zinc-200"
+                          >
+                            {copiedId === `msg-${idx}` ? (
+                              <Check className="w-3 h-3 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>复制回复</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSendPromptToStudio(extractBestPromptForStudio(msg.content))
+                            }
+                            className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 font-medium"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>一键填入简化生图台</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Bottom Input Box with Multimodal Image Upload & Paste */}
+            <div className="p-3.5 bg-[#0d1018] border-t border-white/[0.08] space-y-2.5">
+              {pendingImages.length > 0 && (
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  {pendingImages.map((src, idx) => (
+                    <div key={idx} className="relative w-16 h-16 rounded-lg overflow-hidden border border-white/20 shrink-0">
+                      <img src={src} alt="preview" className="w-full h-full object-cover" />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingImages((p) => p.filter((_, i) => i !== idx))
+                        }
+                        className="absolute top-0.5 right-0.5 bg-black/75 rounded-full p-0.5 text-white hover:text-rose-400"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => imgInputRef.current?.click()}
+                  title="上传图片（需使用 Qwen2.5-VL 等多模态模型）"
+                  className="studio-btn-secondary p-2.5 shrink-0"
+                >
+                  <ImagePlus className="w-4 h-4 text-indigo-400" />
+                </button>
+                <input
+                  ref={imgInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) handleAttachImages(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+
+                <textarea
+                  rows={2}
+                  value={inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                  onPaste={(e) => {
+                    if (e.clipboardData?.files?.length) {
+                      handleAttachImages(e.clipboardData.files);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      handleSendMessage();
+                    }
+                  }}
+                  placeholder="输入对话内容（Enter 发送，Shift+Enter 换行，支持直接 Ctrl+V 粘贴图片进行多模态识图）..."
+                  className="studio-input flex-1 resize-none leading-relaxed"
+                />
+
+                {streaming ? (
+                  <button
+                    type="button"
+                    onClick={() => abortRef.current?.abort()}
+                    className="studio-btn-danger py-2.5 px-4 shrink-0"
+                  >
+                    <StopCircle className="w-4 h-4" />
+                    <span>停止</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleSendMessage}
+                    disabled={!inputText.trim() && pendingImages.length === 0}
+                    className="studio-btn-primary py-2.5 px-5 shrink-0"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span>发送</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 2: DEPLOY & CUSTOM HUGGINGFACE IMPORTER ==================== */}
+      {subTab === 'deploy' && (
+        <div className="space-y-6">
+          {/* Row 1: Engine Control & Storage Location */}
+          <div className="studio-card p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-3">
+              {qwenState?.ollama_ready ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleStopEngine}
+                  className="studio-btn-danger text-xs"
+                >
+                  停止 Ollama 服务
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || qwenState?.status === 'installing'}
+                  onClick={handleStartEngine}
+                  className="studio-btn-primary text-xs"
+                >
+                  <Rocket className="w-4 h-4" />
+                  <span>
+                    {qwenState?.status === 'installing'
+                      ? '正在安装并拉起引擎...'
+                      : qwenState?.ollama_installed
+                      ? '启动独立 Ollama 推理服务'
+                      : '一键安装并启动 Ollama 引擎'}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleUnloadVram}
+                className="studio-btn-secondary text-xs"
+              >
+                <ZapOff className="w-3.5 h-3.5 text-amber-400" />
+                <span>一键清空 Qwen 显存占用</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs text-zinc-400">Qwen 模型存储位置:</span>
+              <div className="inline-flex rounded-lg bg-[#0a0d14] p-1 border border-white/[0.08]">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleSwitchStorage('local')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                    qwenState?.storage_location !== 'gdrive'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <HardDrive className="w-3.5 h-3.5" />
+                  <span>Colab 高速临时盘</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !gdriveMounted}
+                  onClick={() => handleSwitchStorage('gdrive')}
+                  title={gdriveMounted ? '将模型存入 Google Drive，下次重开 Colab 免重新下载' : '未挂载 Google Drive'}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors disabled:opacity-40 ${
+                    qwenState?.storage_location === 'gdrive'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>Google Drive 云盘持久化</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Row 2: PRIMARY FEATURE - Custom / Fine-Tuned HuggingFace Repo Importer */}
+          <form
+            onSubmit={handleImportCustomHF}
+            className="studio-card p-5 space-y-4 border-indigo-500/30"
+          >
+            <div>
+              <h3 className="text-base font-semibold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-indigo-400" />
+                <span>部署你自己微调或指定的 HuggingFace 模型仓库（支持私有仓库 & LoRA）</span>
+              </h3>
+              <p className="text-xs text-zinc-400 mt-1">
+                支持直接填入 HuggingFace 仓库 ID（含 Safetensors 完整微调权重或 GGUF）、单个 <span className="font-mono">.gguf</span> 链接，或 Google Drive 中已有的模型目录路径。私有仓库将自动调用你在「模型下载中心」保存的 HF Token 并使用 <span className="font-mono">aria2c</span> 16 线程高速拉取。
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+              <div className="md:col-span-6">
+                <label className="block text-xs text-zinc-300 mb-1">
+                  主模型 HuggingFace 仓库 ID / 链接 / 云盘路径 *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={hfRepoInput}
+                  onChange={(e) => setHfRepoInput(e.target.value)}
+                  placeholder="如: your-name/qwen2.5-7b-finetune 或 /content/drive/MyDrive/my_qwen"
+                  className="studio-input w-full font-mono text-xs"
+                />
+              </div>
+
+              <div className="md:col-span-3">
+                <label className="block text-xs text-zinc-300 mb-1">自定义模型别名</label>
+                <input
+                  type="text"
+                  value={hfAliasInput}
+                  onChange={(e) => setHfAliasInput(e.target.value)}
+                  placeholder="如: my-qwen-ft (可选)"
+                  className="studio-input w-full font-mono text-xs"
+                />
+              </div>
+
+              <div className="md:col-span-3">
+                <label className="block text-xs text-zinc-300 mb-1">部署引擎与精度转换</label>
+                <select
+                  value={hfImportMode}
+                  onChange={(e) => setHfImportMode(e.target.value as any)}
+                  className="studio-input w-full text-xs"
+                >
+                  <option value="ollama_auto">导入 Ollama (FP16 原精度 / GGUF)</option>
+                  <option value="ollama_q8_0">导入 Ollama 并量化为 Q8_0 (推荐)</option>
+                  <option value="ollama_q4_K_M">导入 Ollama 并量化为 Q4_K_M (省显存)</option>
+                  <option value="transformers">
+                    Transformers 原生直载 (免转换·支持 LoRA/VL 微调)
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+              <div className="md:col-span-5">
+                <label className="block text-xs text-zinc-400 mb-1">
+                  可选：外挂 LoRA Adapter 仓库 ID 或云盘路径 (若为分离式 LoRA 微调)
+                </label>
+                <input
+                  type="text"
+                  value={hfAdapterInput}
+                  onChange={(e) => setHfAdapterInput(e.target.value)}
+                  placeholder="如: your-name/qwen-lora-adapter (完整合并权重请留空)"
+                  className="studio-input w-full font-mono text-xs"
+                />
+              </div>
+
+              <div className="md:col-span-5">
+                <label className="block text-xs text-zinc-400 mb-1">
+                  可选：内置默认 System Prompt (留空保持纯净微调分布)
+                </label>
+                <input
+                  type="text"
+                  value={hfCustomSys}
+                  onChange={(e) => setHfCustomSys(e.target.value)}
+                  placeholder="可选固化至模型的系统提示词..."
+                  className="studio-input w-full text-xs"
+                />
+              </div>
+
+              <div className="md:col-span-2">
+                <button type="submit" disabled={busy} className="studio-btn-primary w-full">
+                  <span>拉取并部署</span>
+                </button>
+              </div>
+            </div>
+
+            {hfImportMode === 'transformers' && (
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hfLoad4Bit}
+                  onChange={(e) => setHfLoad4Bit(e.target.checked)}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500"
+                />
+                <span>启用 bitsandbytes 4-bit (NF4) 低显存量化加载（若环境已装 bitsandbytes）</span>
+              </label>
+            )}
+          </form>
+
+          {/* Active Deployment / Pull Tasks */}
+          {qwenState?.tasks && qwenState.tasks.length > 0 && (
+            <div className="studio-card p-5 space-y-3">
+              <h4 className="text-sm font-semibold text-white">模型部署与拉取进度</h4>
+              <div className="space-y-2.5">
+                {qwenState.tasks.map((t) => (
+                  <div
+                    key={t.id}
+                    className="bg-[#0b0e16] border border-white/[0.07] rounded-lg p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-zinc-200">{t.title}</span>
+                      <span
+                        className={`font-mono ${
+                          t.status === 'error'
+                            ? 'text-rose-400'
+                            : t.status === 'completed'
+                            ? 'text-emerald-400'
+                            : 'text-sky-300'
+                        }`}
+                      >
+                        {t.status === 'completed'
+                          ? '100% 已完成'
+                          : t.status === 'error'
+                          ? '失败'
+                          : `${t.progress}%`}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 bg-white/[0.06] rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          t.status === 'error'
+                            ? 'bg-rose-500'
+                            : t.status === 'completed'
+                            ? 'bg-emerald-500'
+                            : 'bg-indigo-500'
+                        }`}
+                        style={{ width: `${Math.max(4, t.progress)}%` }}
+                      />
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-400 break-all">{t.detail}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Installed Qwen Models Inventory */}
+          <div className="studio-card p-5 space-y-3">
+            <h4 className="text-sm font-semibold text-white">
+              已就绪的可对话模型 ({installedModels.length})
+            </h4>
+            {installedModels.length === 0 ? (
+              <div className="text-xs text-zinc-500 py-5 text-center">
+                当前存储位置尚无已部署的 Qwen 模型，请在上方导入你的微调仓库或在下方一键拉取官方模型
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-white/[0.08] text-zinc-400">
+                      <th className="py-2 pr-4">模型名称 (API model ID)</th>
+                      <th className="py-2 pr-4">推理后端</th>
+                      <th className="py-2 pr-4">磁盘体积</th>
+                      <th className="py-2 pr-4">当前显存状态</th>
+                      <th className="py-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.05]">
+                    {installedModels.map((m) => (
+                      <tr key={m.name} className="hover:bg-white/[0.02]">
+                        <td className="py-2.5 pr-4 font-mono text-zinc-100">{m.name}</td>
+                        <td className="py-2.5 pr-4">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[11px] ${
+                              m.engine === 'transformers'
+                                ? 'bg-violet-500/20 text-violet-300'
+                                : 'bg-indigo-500/15 text-indigo-300'
+                            }`}
+                          >
+                            {m.engine === 'transformers' ? 'Transformers 原生直载' : 'Ollama'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono text-zinc-300">{m.size_gb} GB</td>
+                        <td className="py-2.5 pr-4">
+                          {m.loaded_in_vram ? (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                              显存驻留中 ({m.vram_gb} GB)
+                            </span>
+                          ) : (
+                            <span className="text-zinc-500">待机 (不占显存)</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 text-right space-x-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedModel(m.name);
+                              setSubTab('chat');
+                            }}
+                            className="text-indigo-400 hover:text-indigo-300 font-medium"
+                          >
+                            开始对话
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteModel(m.name)}
+                            className="text-rose-400 hover:text-rose-300"
+                          >
+                            删除
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Official Qwen Quick Presets & Direct Ollama Tag Pull */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h4 className="text-sm font-semibold text-white">官方 Qwen3 / Qwen2.5 / VL 精选一键部署</h4>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={quickOllamaTag}
+                  onChange={(e) => setQuickOllamaTag(e.target.value)}
+                  placeholder="输入任意 Ollama 标签或 hf.co/作者/GGUF仓库..."
+                  className="studio-input py-1.5 text-xs font-mono w-72"
+                />
+                <button
+                  type="button"
+                  disabled={!quickOllamaTag.trim()}
+                  onClick={() => handlePullTag(quickOllamaTag)}
+                  className="studio-btn-secondary text-xs py-1.5"
+                >
+                  直接拉取
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+              {presets.map((p) => {
+                const isInstalled = installedModels.some((m) => m.name === p.tag);
+                return (
+                  <div
+                    key={p.id}
+                    className="studio-card p-4 flex flex-col justify-between space-y-3"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">{p.name}</span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 shrink-0">
+                          {p.size_gb}G
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-amber-300/90 mt-1">{p.vram_recommend}</div>
+                      <p className="text-[11px] text-zinc-400 mt-2 leading-relaxed">
+                        {p.description}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isInstalled) {
+                          setSelectedModel(p.tag);
+                          setSubTab('chat');
+                        } else {
+                          handlePullTag(p.tag);
+                        }
+                      }}
+                      className={
+                        isInstalled
+                          ? 'studio-btn-secondary w-full text-xs py-1.5 border-emerald-500/30 text-emerald-300'
+                          : 'studio-btn-primary w-full text-xs py-1.5'
+                      }
+                    >
+                      {isInstalled ? '已就绪 · 去对话' : `一键拉取 (${p.tag})`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <LogTerminal
+            logs={logs}
+            onClear={onClearLogs}
+            maxHeightClass="h-56"
+            defaultSource="qwen"
+          />
+        </div>
+      )}
+
+      {/* ==================== TAB 3: PUBLIC OPENAI COMPATIBLE API GATEWAY ==================== */}
+      {subTab === 'api' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-6 studio-card p-5 space-y-4">
+            <div className="flex items-center gap-2.5">
+              <Globe className="w-5 h-5 text-indigo-400" />
+              <div>
+                <h3 className="text-base font-semibold text-white">
+                  独立公网 OpenAI 兼容网关 (:8001/v1)
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  采用端口隔离架构，仅对外暴露 <span className="font-mono">/v1/models</span> 与{' '}
+                  <span className="font-mono">/v1/chat/completions</span>，绝不暴露你的管理台与私有图库
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-[#0b0e16] border border-white/[0.08] rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-300">专属公网穿透状态</span>
+                {tunnel?.status === 'running' || tunnel?.status === 'starting' ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleQwenTunnel('stop')}
+                    className="studio-btn-danger text-xs py-1 px-2.5"
+                  >
+                    关闭 API 公网隧道
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleQwenTunnel('start', 'auto')}
+                      className="studio-btn-primary text-xs py-1.5"
+                    >
+                      开启 Cloudflare 公网 API
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleQwenTunnel('start', 'localhost_run')}
+                      className="studio-btn-secondary text-xs py-1.5"
+                    >
+                      开启 SSH 备选隧道
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-zinc-400 mb-1">
+                  OpenAI API Base URL (填入 Cherry Studio / Cursor / 代码脚本)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    readOnly
+                    value={publicOpenAiBase}
+                    className="studio-input flex-1 font-mono text-xs text-emerald-300"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyToClipboard('base-url', publicOpenAiBase)}
+                    className="studio-btn-secondary py-2 px-3"
+                  >
+                    {copiedId === 'base-url' ? (
+                      <Check className="w-4 h-4 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-[#0b0e16] border border-white/[0.08] rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
+                  <Key className="w-3.5 h-3.5 text-amber-400" />
+                  API Key 鉴权密钥
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={apiRequireKey}
+                    onChange={(e) => handleUpdateApiKey(false, e.target.checked)}
+                    className="rounded border-white/20 bg-black/40 text-indigo-500"
+                  />
+                  <span>强制校验 Bearer Key</span>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  className="studio-input flex-1 font-mono text-xs text-amber-300"
+                />
+                <button
+                  type="button"
+                  onClick={() => copyToClipboard('api-key', apiKey)}
+                  className="studio-btn-secondary py-2 px-3"
+                  title="复制 API Key"
+                >
+                  {copiedId === 'api-key' ? (
+                    <Check className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleUpdateApiKey(false)}
+                  className="studio-btn-secondary text-xs py-2"
+                >
+                  保存自定义
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleUpdateApiKey(true)}
+                  className="studio-btn-secondary text-xs py-2"
+                >
+                  随机重置
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-6 studio-card p-5 space-y-3">
+            <h3 className="text-base font-semibold text-white">外部调用代码示例 (OpenAI 标准 SDK)</h3>
+            <p className="text-xs text-zinc-400">
+              无论是 Ollama 模型还是你以 <span className="font-mono">Transformers 原生直载</span> 部署的微调模型，均通过同一标准接口调用：
+            </p>
+            <pre className="bg-[#07090e] border border-white/[0.08] rounded-xl p-4 font-mono text-xs text-zinc-200 overflow-x-auto leading-relaxed">
+{`from openai import OpenAI
+
+client = OpenAI(
+    base_url="${publicOpenAiBase}",
+    api_key="${apiKey || 'sk-colab-none'}",
+)
+
+resp = client.chat.completions.create(
+    model="${selectedModel || 'qwen3:8b'}",
+    messages=[
+        {"role": "user", "content": "你好，请介绍一下你自己！"}
+    ],
+    stream=True,
+)
+
+for chunk in resp:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)`}
+            </pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

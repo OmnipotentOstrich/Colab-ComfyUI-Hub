@@ -26,6 +26,7 @@ from backend.core.downloader import download_manager
 from backend.core.gallery import gallery_manager
 from backend.core.hardware import get_system_telemetry
 from backend.core.nodes_manager import nodes_manager
+from backend.core.qwen_manager import qwen_manager
 from backend.core.storage import MODEL_SUBDIRS, storage_manager
 from backend.core.tunnel import tunnel_manager
 from backend.core.workflow_engine import studio_engine
@@ -177,6 +178,7 @@ def system_overview() -> Dict[str, Any]:
     return {
         "telemetry": get_system_telemetry(),
         "comfy": comfy_manager.get_status(),
+        "qwen": qwen_manager.get_status(),
         "tunnels": tunnel_manager.get_status(),
         "settings": settings_manager.get_public(),
         "downloads": download_manager.list_tasks(),
@@ -646,6 +648,7 @@ async def realtime_hub_ws(websocket: WebSocket) -> None:
                 "type": "tick",
                 "telemetry": get_system_telemetry(),
                 "comfy": comfy_manager.get_status(),
+                "qwen": qwen_manager.get_status(),
                 "tunnels": tunnel_manager.get_status(),
                 "downloads": download_manager.list_tasks(),
             }

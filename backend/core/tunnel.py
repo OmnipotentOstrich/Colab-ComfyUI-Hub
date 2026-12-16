@@ -15,6 +15,7 @@ from backend.core.auth import auth_manager
 from backend.core.config import (
     COMFY_PORT,
     HUB_PORT,
+    QWEN_API_PORT,
     RUNTIME_STATE_DIR,
     STATUS_FILE_PATH,
 )
@@ -72,6 +73,7 @@ class DualTunnelManager:
         self.tunnels: Dict[str, TunnelProcess] = {
             "hub": TunnelProcess("hub", HUB_PORT, "HUB_COLAB_PROXY_URL"),
             "comfy": TunnelProcess("comfy", COMFY_PORT, "COMFY_COLAB_PROXY_URL"),
+            "qwen": TunnelProcess("qwen", QWEN_API_PORT, "QWEN_COLAB_PROXY_URL"),
         }
         ext_url = os.environ.get("HUB_EXTERNAL_URL", "").strip()
         if ext_url:
@@ -349,8 +351,10 @@ class DualTunnelManager:
         return {
             "hub": self.tunnels["hub"].to_dict(),
             "comfy": self.tunnels["comfy"].to_dict(),
+            "qwen": self.tunnels["qwen"].to_dict(),
             "local_hub_url": f"http://127.0.0.1:{HUB_PORT}",
             "local_comfy_url": f"http://127.0.0.1:{COMFY_PORT}",
+            "local_qwen_api_url": f"http://127.0.0.1:{QWEN_API_PORT}/v1",
         }
 
     def _persist_status(self) -> None:

@@ -7,6 +7,7 @@ import {
   Workflow,
   Images,
   LogOut,
+  Bot,
 } from 'lucide-react';
 import {
   ComfyStatus,
@@ -14,6 +15,7 @@ import {
   HubSettings,
   LogEntry,
   NavTab,
+  QwenState,
   StudioJob,
   SystemTelemetry,
   TunnelsState,
@@ -32,6 +34,7 @@ import { ModelHubPage } from './pages/ModelHubPage';
 import { NodesPage } from './pages/NodesPage';
 import { WorkspacePage } from './pages/WorkspacePage';
 import { GalleryPage } from './pages/GalleryPage';
+import { QwenChatPage } from './pages/QwenChatPage';
 
 export const App: React.FC = () => {
   const [authChecking, setAuthChecking] = useState(true);
@@ -41,11 +44,13 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null);
   const [comfy, setComfy] = useState<ComfyStatus | null>(null);
+  const [qwen, setQwen] = useState<QwenState | null>(null);
   const [tunnels, setTunnels] = useState<TunnelsState | null>(null);
   const [settings, setSettings] = useState<HubSettings | null>(null);
   const [downloads, setDownloads] = useState<DownloadTask[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [latestJobEvent, setLatestJobEvent] = useState<StudioJob | null>(null);
+  const [incomingStudioPrompt, setIncomingStudioPrompt] = useState<string | null>(null);
   const [busyTopAction, setBusyTopAction] = useState(false);
 
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
@@ -77,6 +82,7 @@ export const App: React.FC = () => {
         apiFetch<{
           telemetry: SystemTelemetry;
           comfy: ComfyStatus;
+          qwen?: QwenState;
           tunnels: TunnelsState;
           settings: HubSettings;
           downloads: DownloadTask[];
@@ -85,6 +91,7 @@ export const App: React.FC = () => {
       ]);
       setTelemetry(ov.telemetry);
       setComfy(ov.comfy);
+      if (ov.qwen) setQwen(ov.qwen);
       setTunnels(ov.tunnels);
       setSettings(ov.settings);
       setDownloads(ov.downloads);
@@ -109,6 +116,7 @@ export const App: React.FC = () => {
       if (msg.type === 'tick') {
         setTelemetry(msg.telemetry);
         setComfy(msg.comfy);
+        if (msg.qwen) setQwen(msg.qwen);
         setTunnels(msg.tunnels);
         setDownloads(msg.downloads);
       } else if (msg.type === 'log' && msg.entry) {
@@ -151,6 +159,16 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleUnloadQwenTop = async () => {
+    try {
+      await apiFetch('/api/qwen/unload', { method: 'POST' });
+      notify('已从 GPU 显存卸载 Qwen 模型');
+      fetchOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
   const handleLogout = async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' });
     setStoredToken('');
@@ -181,6 +199,12 @@ export const App: React.FC = () => {
       label: '控制台与隧道',
       sub: '部署 / 进程 / 日志',
       icon: <LayoutDashboard className="w-4 h-4" />,
+    },
+    {
+      id: 'qwen',
+      label: 'Qwen 对话与部署',
+      sub: '独立大模型 / 微调HF',
+      icon: <Bot className="w-4 h-4" />,
     },
     {
       id: 'studio',
@@ -275,11 +299,13 @@ export const App: React.FC = () => {
         <TopTelemetryBar
           telemetry={telemetry}
           comfy={comfy}
+          qwen={qwen}
           tunnels={tunnels}
           downloads={downloads}
           onStartComfy={() => handleQuickProcess('start')}
           onStopComfy={() => handleQuickProcess('stop')}
           onRestartComfy={() => handleQuickProcess('restart')}
+          onUnloadQwen={handleUnloadQwenTop}
           onNavigate={setActiveTab}
           busyAction={busyTopAction}
         />
@@ -298,10 +324,25 @@ export const App: React.FC = () => {
               notify={notify}
             />
           )}
+          {activeTab === 'qwen' && (
+            <QwenChatPage
+              liveQwenState={qwen}
+              logs={logs}
+              onClearLogs={handleClearLogs}
+              onSendPromptToStudio={(promptText) => {
+                setIncomingStudioPrompt(promptText);
+                setActiveTab('studio');
+              }}
+              onRefreshOverview={fetchOverview}
+              notify={notify}
+            />
+          )}
           {activeTab === 'studio' && (
             <QuickStudioPage
               comfy={comfy}
               latestJobEvent={latestJobEvent}
+              incomingPrompt={incomingStudioPrompt}
+              onConsumeIncomingPrompt={() => setIncomingStudioPrompt(null)}
               notify={notify}
             />
           )}
