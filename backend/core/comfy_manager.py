@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 import httpx
+import psutil
 
 from backend.core.auth import auth_manager
 from backend.core.config import COMFY_DIR, COMFY_HOST, COMFY_PORT, settings_manager
@@ -97,11 +98,16 @@ class ComfyProcessManager:
             pass
         return None
 
-    def is_port_ready(self) -> bool:
+    @staticmethod
+    def _is_port_bound() -> bool:
         try:
             with socket.create_connection((COMFY_HOST, COMFY_PORT), timeout=0.15):
-                pass
+                return True
         except OSError:
+            return False
+
+    def is_port_ready(self) -> bool:
+        if not self._is_port_bound():
             return False
         url = f"http://{COMFY_HOST}:{COMFY_PORT}/system_stats"
         try:
@@ -110,6 +116,53 @@ class ComfyProcessManager:
                 return resp.status_code == 200
         except Exception:
             return False
+
+    def _kill_orphan_comfy_on_port(self) -> int:
+        """Terminate any unmanaged/inherited ComfyUI process holding COMFY_PORT (e.g. kept alive across Hub hot-restart)."""
+        killed_pids: List[int] = []
+        my_pid = os.getpid()
+        targets: List[psutil.Process] = []
+        seen: set[int] = set()
+
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                pid = proc.info["pid"]
+                if pid == my_pid or pid in seen:
+                    continue
+                cmdline = " ".join(proc.info.get("cmdline") or [])
+                if "main.py" in cmdline and (str(COMFY_PORT) in cmdline or "ComfyUI" in cmdline):
+                    targets.append(proc)
+                    seen.add(pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+        if not targets and self._is_port_bound():
+            try:
+                for conn in psutil.net_connections(kind="inet"):
+                    if conn.laddr and conn.laddr.port == COMFY_PORT and conn.pid and conn.pid != my_pid and conn.pid not in seen:
+                        try:
+                            targets.append(psutil.Process(conn.pid))
+                            seen.add(conn.pid)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+            except (psutil.AccessDenied, OSError):
+                pass
+
+        for p in targets:
+            try:
+                p.terminate()
+                killed_pids.append(p.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        if targets:
+            _, alive = psutil.wait_procs(targets, timeout=5.0)
+            for p in alive:
+                try:
+                    p.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        return len(killed_pids)
 
     def build_launch_args(self) -> List[str]:
         cfg = settings_manager.get_all()
@@ -153,14 +206,12 @@ class ComfyProcessManager:
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
             alive = self._process is not None and self._process.poll() is None
-            if self._status in ("starting", "running") and not alive:
-                # Also check if an externally started ComfyUI is listening on COMFY_PORT
+            if not alive:
                 if self.is_port_ready():
                     self._status = "running"
-                else:
+                    self._last_error = None
+                elif self._status in ("starting", "running"):
                     self._status = "stopped"
-            elif self._status == "stopped" and self.is_port_ready():
-                self._status = "running"
 
             return {
                 "installed": self.is_installed,
@@ -215,10 +266,12 @@ class ComfyProcessManager:
                     elif COMFY_DIR.exists() and any(COMFY_DIR.iterdir()):
                         self._run_step_cmd(["git", "init"], cwd=COMFY_DIR)
                         self._run_step_cmd(["git", "remote", "add", "origin", COMFY_REPO_URL], cwd=COMFY_DIR)
+                        branch_name = "master"
                         rc = self._run_step_cmd(["git", "fetch", "--depth", "1", "origin", "master"], cwd=COMFY_DIR)
                         if rc != 0:
+                            branch_name = "main"
                             rc = self._run_step_cmd(["git", "fetch", "--depth", "1", "origin", "main"], cwd=COMFY_DIR)
-                        rc = self._run_step_cmd(["git", "checkout", "-f", "FETCH_HEAD"], cwd=COMFY_DIR)
+                        rc = self._run_step_cmd(["git", "checkout", "-B", branch_name, "-f", "FETCH_HEAD"], cwd=COMFY_DIR)
                     else:
                         COMFY_DIR.parent.mkdir(parents=True, exist_ok=True)
                         rc = self._run_step_cmd(["git", "clone", "--depth", "1", COMFY_REPO_URL, str(COMFY_DIR)])
@@ -226,7 +279,22 @@ class ComfyProcessManager:
                         raise RuntimeError(f"克隆 ComfyUI 仓库失败 (exit={rc})")
                 else:
                     self.append_log("检测到已安装 ComfyUI，正在拉取最新代码更新...", source="deploy")
-                    self._run_step_cmd(["git", "pull"], cwd=COMFY_DIR)
+                    head_ref = subprocess.run(
+                        ["git", "-C", str(COMFY_DIR), "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    ).stdout.strip()
+                    if head_ref in ("", "HEAD"):
+                        rc = self._run_step_cmd(["git", "fetch", "--depth", "1", "origin", "master"], cwd=COMFY_DIR)
+                        bname = "master"
+                        if rc != 0:
+                            rc = self._run_step_cmd(["git", "fetch", "--depth", "1", "origin", "main"], cwd=COMFY_DIR)
+                            bname = "main"
+                        if rc == 0:
+                            self._run_step_cmd(["git", "checkout", "-B", bname, "-f", "FETCH_HEAD"], cwd=COMFY_DIR)
+                    else:
+                        self._run_step_cmd(["git", "pull", "--ff-only", "origin", head_ref], cwd=COMFY_DIR)
 
                 req_file = COMFY_DIR / "requirements.txt"
                 if req_file.exists():
@@ -275,9 +343,13 @@ class ComfyProcessManager:
                     except Exception as restore_exc:
                         self.append_log(f"云盘插件同步提示: {restore_exc}", source="deploy", level="warn")
 
-                self.append_log("ComfyUI 部署/更新完成！现在可以点击「启动 ComfyUI」。", source="deploy")
+                already_up = self.is_port_ready()
+                if already_up:
+                    self.append_log("ComfyUI 依赖校验完成（检测到现有 ComfyUI 服务仍在 :8188 正常运行，如需应用更新请点击「重启服务」）。", source="deploy")
+                else:
+                    self.append_log("ComfyUI 部署/更新完成！现在可以点击「启动 ComfyUI」。", source="deploy")
                 with self._lock:
-                    self._status = "stopped"
+                    self._status = "running" if already_up else "stopped"
             except Exception as exc:
                 self.append_log(f"部署出错: {exc}", source="deploy", level="error")
                 with self._lock:
@@ -298,6 +370,22 @@ class ComfyProcessManager:
                 tunnel_manager.require_comfy_gateway()
             if self._process is not None and self._process.poll() is None:
                 return self.get_status()
+
+            if self.is_port_ready():
+                self._status = "running"
+                self._last_error = None
+                self.append_log(
+                    f"检测到 ComfyUI 已在 {COMFY_HOST}:{COMFY_PORT} 正常运行中，已直接接管现有进程（如需重新加载节点请点击「重启服务」）。",
+                    source="system",
+                )
+                if should_tunnel:
+                    tunnel_manager.start_tunnel("comfy")
+                return self.get_status()
+
+            if self._is_port_bound():
+                self.append_log(f"检测到端口 {COMFY_PORT} 存在未响应残留进程，正在自动清理...", source="system", level="warn")
+                self._kill_orphan_comfy_on_port()
+                time.sleep(0.5)
 
             storage_manager.ensure_directories()
             args = self.build_launch_args()
@@ -346,9 +434,13 @@ class ComfyProcessManager:
             pass
         finally:
             rc = proc.wait()
+            still_ready = self.is_port_ready()
             with self._lock:
                 if self._process is proc:
-                    if self._status != "stopped":
+                    if still_ready:
+                        self._status = "running"
+                        self._last_error = None
+                    elif self._status != "stopped":
                         self._status = "stopped" if rc == 0 else "error"
                         if rc != 0:
                             self._last_error = f"ComfyUI 进程异常退出 (exit code {rc})"
@@ -383,6 +475,9 @@ class ComfyProcessManager:
                     proc.kill()
                 except Exception:
                     pass
+        elif self._is_port_bound():
+            self.append_log("正在关闭后台驻留的 ComfyUI 进程 (:8188)...", source="system")
+            self._kill_orphan_comfy_on_port()
 
         if stop_comfy_tunnel:
             tunnel_manager.stop_tunnel("comfy")
