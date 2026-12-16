@@ -247,13 +247,12 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
 
   const handleCopyToGdrive = async (m: InstalledModel) => {
     try {
-      notify(`正在将 ${m.filename} 转存至 Google Drive...`);
       await apiFetch('/api/models/copy-to-gdrive', {
         method: 'POST',
         body: JSON.stringify({ subdir: m.subdir, filename: m.filename }),
       });
-      notify(`已成功转存至 Google Drive 共享模型库！`);
-      loadCatalog();
+      notify(`已加入后台云盘转存队列：${m.filename}，可在上方「下载任务队列」查看实时写入进度！`);
+      onRefreshOverview();
     } catch (err: any) {
       notify(err.message, 'error');
     }
@@ -719,16 +718,27 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
                       {m.size_gb >= 0.1 ? `${m.size_gb} GB` : `${m.size_mb} MB`}
                     </td>
                     <td className="py-2.5 text-right space-x-2">
-                      {m.location === 'local' && settings?.gdrive_mounted && (
-                        <button
-                          type="button"
-                          onClick={() => handleCopyToGdrive(m)}
-                          className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300"
-                        >
-                          <ArrowUpRight className="w-3.5 h-3.5" />
-                          <span>转存云盘</span>
-                        </button>
-                      )}
+                      {m.location === 'local' && settings?.gdrive_mounted && (() => {
+                        const cleanName = m.filename.replace('/ (完整模型目录)', '').replace(/^\/+|\/+$/g, '');
+                        const isCopying = liveTasks.some(
+                          (t) =>
+                            t.engine === '云盘转存' &&
+                            t.subdir === m.subdir &&
+                            t.filename === cleanName &&
+                            (t.status === 'downloading' || t.status === 'queued')
+                        );
+                        return (
+                          <button
+                            type="button"
+                            disabled={isCopying}
+                            onClick={() => handleCopyToGdrive(m)}
+                            className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 disabled:opacity-50"
+                          >
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                            <span>{isCopying ? '云盘写入中...' : '转存云盘'}</span>
+                          </button>
+                        );
+                      })()}
                       <button
                         type="button"
                         onClick={() => handleDeleteModel(m)}

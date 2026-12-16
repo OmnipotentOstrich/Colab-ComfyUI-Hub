@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -284,20 +285,165 @@ class ModelDownloadManager:
             return True
         return False
 
+    @staticmethod
+    def _format_bytes(num: float) -> str:
+        if num >= 1024 ** 3:
+            return f"{num / (1024 ** 3):.2f}GB"
+        if num >= 1024 ** 2:
+            return f"{num / (1024 ** 2):.1f}MB"
+        if num >= 1024:
+            return f"{num / 1024:.0f}KB"
+        return f"{int(num)}B"
+
     def copy_model_to_gdrive(self, subdir: str, filename: str) -> Dict[str, Any]:
+        """
+        Asynchronously stream-copy a local model file (or HF repo directory) to Google Drive
+        with pre-flight free-space check, live progress/speed/ETA in the task queue, and cancellation.
+        """
         if not settings_manager.gdrive_available:
             raise RuntimeError("当前未挂载 Google Drive，无法转存至云盘")
         clean_sub = sanitize_model_subdir(subdir)
+        clean_fname = filename.replace("/ (完整模型目录)", "").strip("/")
         src_base = (COMFY_DIR / "models" / clean_sub).resolve()
-        src = (src_base / filename).resolve()
+        src = (src_base / clean_fname).resolve()
         if not str(src).startswith(str(src_base)) or not src.exists():
-            raise FileNotFoundError("源模型文件不存在")
+            raise FileNotFoundError(f"源模型文件不存在: {clean_fname}")
 
         dst_base = (settings_manager.gdrive_hub_dir / "models" / clean_sub).resolve()
-        dst = (dst_base / filename).resolve()
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        return {"subdir": clean_sub, "filename": filename, "gdrive_path": str(dst)}
+        dst_base.mkdir(parents=True, exist_ok=True)
+        dst = (dst_base / clean_fname).resolve()
+        if not str(dst).startswith(str(dst_base)):
+            raise ValueError("非法的目标模型路径")
+
+        # Return existing running task if user clicked twice
+        with self._lock:
+            for tid in self._task_order:
+                t = self._tasks.get(tid)
+                if (
+                    t
+                    and t.engine == "云盘转存"
+                    and t.subdir == clean_sub
+                    and t.filename == clean_fname
+                    and t.status in ("queued", "downloading")
+                ):
+                    return {"subdir": clean_sub, "filename": clean_fname, "gdrive_path": str(dst), "task": t.to_dict()}
+
+        # Calculate total bytes & verify Google Drive free space upfront
+        if src.is_dir():
+            file_pairs: List[Tuple[Path, Path]] = [
+                (fp, dst / fp.relative_to(src)) for fp in sorted(src.rglob("*")) if fp.is_file()
+            ]
+        else:
+            file_pairs = [(src, dst)]
+
+        total_bytes = sum(fp.stat().st_size for fp, _ in file_pairs)
+        needed_bytes = sum(
+            fp.stat().st_size
+            for fp, dp in file_pairs
+            if not (dp.exists() and dp.is_file() and dp.stat().st_size == fp.stat().st_size)
+        )
+        free_bytes = shutil.disk_usage(dst_base).free
+        safety_margin = 128 * 1024 * 1024
+        if needed_bytes + safety_margin > free_bytes:
+            raise RuntimeError(
+                f"Google Drive 剩余空间不足：转存 {clean_fname} 需要 {needed_bytes / (1024 ** 3):.2f} GB，"
+                f"当前云盘仅剩 {free_bytes / (1024 ** 3):.2f} GB。"
+            )
+
+        task = DownloadTask(
+            url=f"local://{clean_sub}/{clean_fname}",
+            subdir=clean_sub,
+            filename=clean_fname,
+            target_location="gdrive",
+            title=f"☁️ 转存云盘: {clean_fname}",
+        )
+        task.engine = "云盘转存"
+        task.dest_path = str(dst)
+        task.total_text = self._format_bytes(total_bytes)
+        task.status = "downloading"
+
+        with self._lock:
+            self._tasks[task.id] = task
+            self._task_order.insert(0, task.id)
+
+        def _copy_worker() -> None:
+            copied = 0
+            last_tick = time.time()
+            bytes_since_tick = 0
+            chunk_size = 4 * 1024 * 1024  # 4MB chunks for smooth FUSE Drive throughput
+            current_part: Optional[Path] = None
+            try:
+                for s_file, d_file in file_pairs:
+                    if task._cancel_flag:
+                        task.status = "cancelled"
+                        return
+                    d_file.parent.mkdir(parents=True, exist_ok=True)
+                    f_size = s_file.stat().st_size
+                    if d_file.exists() and d_file.is_file() and d_file.stat().st_size == f_size:
+                        copied += f_size
+                        if total_bytes > 0:
+                            task.progress = min(99.9, copied / total_bytes * 100.0)
+                        task.downloaded_text = self._format_bytes(copied)
+                        continue
+
+                    part_path = d_file.with_name(d_file.name + ".part")
+                    current_part = part_path
+                    with s_file.open("rb") as rfp, part_path.open("wb") as wfp:
+                        while True:
+                            if task._cancel_flag:
+                                break
+                            buf = rfp.read(chunk_size)
+                            if not buf:
+                                break
+                            wfp.write(buf)
+                            copied += len(buf)
+                            bytes_since_tick += len(buf)
+
+                            now = time.time()
+                            elapsed = now - last_tick
+                            if elapsed >= 0.5:
+                                spd = bytes_since_tick / elapsed
+                                task.downloaded_text = self._format_bytes(copied)
+                                task.speed_text = f"{self._format_bytes(spd)}/s"
+                                if total_bytes > 0:
+                                    task.progress = min(99.9, copied / total_bytes * 100.0)
+                                    rem = max(0, total_bytes - copied)
+                                    eta_s = int(rem / spd) if spd > 1 else 0
+                                    task.eta_text = f"{eta_s}s" if eta_s < 60 else f"{eta_s // 60}m{eta_s % 60}s"
+                                last_tick = now
+                                bytes_since_tick = 0
+                        if not task._cancel_flag:
+                            wfp.flush()
+                            try:
+                                os.fsync(wfp.fileno())
+                            except OSError:
+                                pass
+
+                    if task._cancel_flag:
+                        part_path.unlink(missing_ok=True)
+                        task.status = "cancelled"
+                        return
+
+                    part_path.replace(d_file)
+                    current_part = None
+
+                storage_manager.sync_gdrive_models_symlinks()
+                task.downloaded_text = self._format_bytes(total_bytes)
+                task.progress = 100.0
+                task.status = "completed"
+                task.speed_text = "已存入云盘"
+                task.eta_text = "0s"
+                task.finished_at = time.time()
+            except Exception as exc:
+                if current_part is not None:
+                    current_part.unlink(missing_ok=True)
+                task.status = "cancelled" if task._cancel_flag else "error"
+                if not task._cancel_flag:
+                    task.error = f"转存云盘失败: {exc}"
+                task.finished_at = time.time()
+
+        threading.Thread(target=_copy_worker, daemon=True).start()
+        return {"subdir": clean_sub, "filename": clean_fname, "gdrive_path": str(dst), "task": task.to_dict()}
 
     def enqueue(
         self,
