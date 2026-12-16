@@ -71,11 +71,15 @@ export interface TunnelsState {
 
 export interface QwenInstalledModel {
   name: string;
-  engine: 'ollama' | 'transformers';
+  engine: 'ollama' | 'transformers' | 'llamacpp';
   size_gb: number;
   loaded_in_vram: boolean;
   vram_gb: number;
   vision: boolean;
+  ctx_size?: number;
+  shard_count?: number;
+  lora_count?: number;
+  has_mmproj?: boolean;
   model_path?: string;
   adapter_path?: string | null;
 }
@@ -92,6 +96,9 @@ export interface QwenTask {
 export interface QwenState {
   ollama_installed: boolean;
   ollama_ready: boolean;
+  llama_server_installed?: boolean;
+  llama_server_ready?: boolean;
+  llama_building?: boolean;
   status: 'stopped' | 'installing' | 'starting' | 'running' | 'error';
   last_error: string | null;
   storage_location: 'local' | 'gdrive';

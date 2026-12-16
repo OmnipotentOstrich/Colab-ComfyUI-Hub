@@ -18,11 +18,18 @@ import httpx
 from backend.core.comfy_manager import comfy_manager
 from backend.core.config import (
     HF_WORKER_PORT,
+    LLAMA_SERVER_PORT,
     OLLAMA_PORT,
     PRESETS_DIR,
     RUNTIME_STATE_DIR,
     settings_manager,
 )
+from backend.core.hardware import probe_gpu
+
+ARIA2_PROGRESS_RE = re.compile(
+    r"\[#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)\((\d+)%\).*?DL:([0-9.]+[A-Za-z]+)(?:\s+ETA:([0-9A-Za-z]+))?\]"
+)
+SHARD_FIRST_RE = re.compile(r"^(.*-)(0*1)(-of-(0*\d+)\.gguf)(\?.*)?$", re.IGNORECASE)
 
 
 def _clean_alias_name(raw: str) -> str:
@@ -48,6 +55,9 @@ class QwenDeploymentManager:
         self._lock = threading.RLock()
         self._ollama_proc: Optional[subprocess.Popen] = None
         self._hf_worker_proc: Optional[subprocess.Popen] = None
+        self._llama_proc: Optional[subprocess.Popen] = None
+        self._active_llama_model: Optional[str] = None
+        self._llama_building: bool = False
         self._status: str = "stopped"  # stopped | installing | starting | running | error
         self._last_error: Optional[str] = None
         self._active_storage_path: Optional[str] = None
@@ -106,6 +116,14 @@ class QwenDeploymentManager:
     def _hf_registry_path(self) -> Path:
         return self.get_qwen_root_dir() / "registered_hf_models.json"
 
+    def _llamacpp_registry_path(self) -> Path:
+        return self.get_qwen_root_dir() / "registered_llamacpp_models.json"
+
+    def get_gguf_bundles_dir(self) -> Path:
+        d = self.get_qwen_root_dir() / "gguf_bundles"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
     def load_presets_and_roles(self) -> Dict[str, Any]:
         p = PRESETS_DIR / "qwen_models.json"
         if not p.exists():
@@ -152,6 +170,205 @@ class QwenDeploymentManager:
         except Exception:
             pass
         return None
+
+    def is_llama_server_ready(self) -> bool:
+        if not self._is_local_port_open(LLAMA_SERVER_PORT):
+            return False
+        try:
+            with httpx.Client(timeout=1.5, trust_env=False) as client:
+                r = client.get(f"http://127.0.0.1:{LLAMA_SERVER_PORT}/health")
+                return r.status_code == 200
+        except Exception:
+            return False
+
+    # ---------- CUDA llama-server Binary Builder & Google Drive Cache ----------
+    @staticmethod
+    def _detect_cuda_arch() -> str:
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            try:
+                proc = subprocess.run(
+                    [smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    cap = proc.stdout.strip().splitlines()[0].strip().replace(".", "")
+                    if cap.isdigit():
+                        return cap
+            except Exception:
+                pass
+        return "native"
+
+    def find_llama_server_binary(self) -> Optional[str]:
+        exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+        local_bin = RUNTIME_STATE_DIR / "llama_cpp_bin" / exe_name
+        if local_bin.exists():
+            return str(local_bin)
+
+        sys_bin = shutil.which("llama-server")
+        if sys_bin:
+            return sys_bin
+
+        if settings_manager.gdrive_available and os.name != "nt":
+            arch = self._detect_cuda_arch()
+            cached = settings_manager.gdrive_hub_dir / "bin" / f"llama_cpp_sm{arch}" / exe_name
+            if cached.exists() and cached.stat().st_size > 1_000_000:
+                local_bin.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached, local_bin)
+                local_bin.chmod(0o755)
+                return str(local_bin)
+        return None
+
+    def ensure_llama_server_installed(self, force_rebuild: bool = False) -> str:
+        if not force_rebuild:
+            existing = self.find_llama_server_binary()
+            if existing:
+                return existing
+
+        if os.name == "nt":
+            raise RuntimeError(
+                "本地 Windows 未检测到 llama-server.exe；在 Google Colab Linux 上系统将自动编译并缓存 CUDA 版 llama-server。"
+            )
+
+        with self._lock:
+            if self._llama_building:
+                raise RuntimeError("CUDA 版 llama-server 正在编译构建中，请查看下方实时日志")
+            self._llama_building = True
+
+        try:
+            if not shutil.which("cmake") or not shutil.which("ninja"):
+                self.log("正在安装 cmake 与 ninja-build 极速编译工具...")
+                subprocess.run(["apt-get", "update", "-qq"], check=False)
+                subprocess.run(["apt-get", "install", "-y", "-qq", "cmake", "ninja-build", "build-essential"], check=False)
+
+            arch = self._detect_cuda_arch()
+            has_nvcc = shutil.which("nvcc") is not None or Path("/usr/local/cuda/bin/nvcc").exists()
+            env = os.environ.copy()
+            if Path("/usr/local/cuda/bin").exists() and "/usr/local/cuda/bin" not in env.get("PATH", ""):
+                env["PATH"] = f"/usr/local/cuda/bin:{env.get('PATH', '')}"
+
+            src_dir = Path("/tmp/colab_hub_llama_cpp_src")
+            if src_dir.exists():
+                shutil.rmtree(src_dir, ignore_errors=True)
+
+            self.log("正在拉取最新官方 ggml-org/llama.cpp 源码 (支持最新 Qwen4 / MoE / 多模态 GGUF 架构)...")
+            rc = subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(src_dir)],
+                check=False,
+            ).returncode
+            if rc != 0:
+                raise RuntimeError("克隆 ggml-org/llama.cpp 仓库失败")
+
+            cmake_cmd = [
+                "cmake",
+                "-B",
+                str(src_dir / "build"),
+                "-S",
+                str(src_dir),
+                "-G",
+                "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DBUILD_SHARED_LIBS=OFF",
+                "-DLLAMA_BUILD_TESTS=OFF",
+                "-DLLAMA_BUILD_EXAMPLES=OFF",
+                "-DLLAMA_CURL=OFF",
+            ]
+            if has_nvcc:
+                cmake_cmd.extend(["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={arch}"])
+                self.log(f"已启用 CUDA GPU 硬件加速编译 (目标架构 sm_{arch}，单架构极速静态构建，约需 1.5~2.5 分钟)...")
+            else:
+                self.log("未检测到 nvcc，回退为 CPU 编译模式...", level="warn")
+
+            self._run_logged_build(cmake_cmd, env=env)
+            cores = str(os.cpu_count() or 4)
+            build_cmd = [
+                "cmake",
+                "--build",
+                str(src_dir / "build"),
+                "--config",
+                "Release",
+                "--target",
+                "llama-server",
+                "-j",
+                cores,
+            ]
+            self._run_logged_build(build_cmd, env=env)
+
+            built_bin = src_dir / "build" / "bin" / "llama-server"
+            if not built_bin.exists():
+                raise RuntimeError("编译结束但未生成 build/bin/llama-server 可执行文件")
+
+            dest_bin = RUNTIME_STATE_DIR / "llama_cpp_bin" / "llama-server"
+            dest_bin.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(built_bin, dest_bin)
+            dest_bin.chmod(0o755)
+
+            if settings_manager.gdrive_available:
+                gdrive_cache = settings_manager.gdrive_hub_dir / "bin" / f"llama_cpp_sm{arch}" / "llama-server"
+                gdrive_cache.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest_bin, gdrive_cache)
+                self.log(f"已将编译好的 CUDA llama-server 缓存至 Google Drive ({gdrive_cache})，今后开机 0 秒免编译直用！")
+
+            shutil.rmtree(src_dir, ignore_errors=True)
+            return str(dest_bin)
+        finally:
+            with self._lock:
+                self._llama_building = False
+
+    def _run_logged_build(self, cmd: List[str], env: Dict[str, str]) -> None:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        assert proc.stdout is not None
+        last_lines: List[str] = []
+        for line in proc.stdout:
+            s = line.strip()
+            if not s:
+                continue
+            last_lines.append(s)
+            if len(last_lines) > 10:
+                last_lines.pop(0)
+            self.log(s)
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"编译命令失败 (code={rc}): {' | '.join(last_lines[-3:])}")
+
+    def build_llama_server_async(self, force_rebuild: bool = False) -> Dict[str, Any]:
+        task_id = uuid.uuid4().hex[:8]
+        task = {
+            "id": task_id,
+            "title": "构建/升级 GPU CUDA 版 llama-server 引擎",
+            "status": "running",
+            "progress": 15.0,
+            "detail": "正在检测 CUDA 架构并编译 llama-server...",
+            "created_at": time.time(),
+        }
+        with self._lock:
+            self._tasks[task_id] = task
+
+        def _worker() -> None:
+            try:
+                bin_path = self.ensure_llama_server_installed(force_rebuild=force_rebuild)
+                task["progress"] = 100.0
+                task["status"] = "completed"
+                task["detail"] = f"CUDA llama-server 已就绪: {bin_path}"
+            except Exception as exc:
+                task["status"] = "error"
+                task["detail"] = str(exc)
+                self.log(f"构建 llama-server 失败: {exc}", level="error")
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return task
 
     def install_and_start_ollama(self) -> Dict[str, Any]:
         with self._lock:
@@ -310,6 +527,10 @@ class QwenDeploymentManager:
         with self._lock:
             hf_proc = self._hf_worker_proc
             self._hf_worker_proc = None
+            llama_proc = self._llama_proc
+            self._llama_proc = None
+            unloaded_llama_name = self._active_llama_model
+            self._active_llama_model = None
         if hf_proc and hf_proc.poll() is None:
             try:
                 hf_proc.terminate()
@@ -320,6 +541,17 @@ class QwenDeploymentManager:
                 except Exception:
                     pass
             freed_models.append("Transformers 原生进程")
+
+        if llama_proc and llama_proc.poll() is None:
+            try:
+                llama_proc.terminate()
+                llama_proc.wait(timeout=5)
+            except Exception:
+                try:
+                    llama_proc.kill()
+                except Exception:
+                    pass
+            freed_models.append(unloaded_llama_name or "llama-server 进程")
 
         if freed_models:
             self.log(f"已从 GPU 显存卸载模型: {', '.join(freed_models)}")
@@ -338,6 +570,22 @@ class QwenDeploymentManager:
 
     def _save_registered_hf_models(self, items: List[Dict[str, Any]]) -> None:
         self._hf_registry_path().write_text(
+            json.dumps(items, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def _load_registered_llamacpp_models(self) -> List[Dict[str, Any]]:
+        reg = self._llamacpp_registry_path()
+        if not reg.exists():
+            return []
+        try:
+            data = json.loads(reg.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_registered_llamacpp_models(self, items: List[Dict[str, Any]]) -> None:
+        self._llamacpp_registry_path().write_text(
             json.dumps(items, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -394,6 +642,31 @@ class QwenDeploymentManager:
                 }
             )
 
+        # Direct llama.cpp (llama-server) multi-shard + LoRA + mmproj GGUF bundles
+        llama_ready = self.is_llama_server_ready()
+        gpu_vram_gb = 0.0
+        if llama_ready:
+            gpu_vram_gb = float(probe_gpu().get("vram_used_gb") or 0.0)
+
+        for item in self._load_registered_llamacpp_models():
+            mname = item["name"]
+            is_loaded = bool(llama_ready and self._active_llama_model == mname)
+            est_vram = gpu_vram_gb if (is_loaded and gpu_vram_gb > 0) else (float(item.get("size_gb") or 0.0) if is_loaded else 0.0)
+            installed_models.append(
+                {
+                    "name": mname,
+                    "engine": "llamacpp",
+                    "size_gb": item.get("size_gb", 0.0),
+                    "loaded_in_vram": is_loaded,
+                    "vram_gb": round(est_vram, 2),
+                    "vision": bool(item.get("mmproj_path")),
+                    "ctx_size": item.get("ctx_size", 131072),
+                    "shard_count": len(item.get("shard_paths", [])),
+                    "lora_count": len(item.get("lora_paths", [])),
+                    "has_mmproj": bool(item.get("mmproj_path")),
+                }
+            )
+
         return {
             "installed": installed_models,
             "loaded_vram_total_gb": round(sum(m["vram_gb"] for m in installed_models if m["loaded_in_vram"]), 2),
@@ -415,6 +688,9 @@ class QwenDeploymentManager:
         return {
             "ollama_installed": self.find_ollama_binary() is not None,
             "ollama_ready": ollama_ready,
+            "llama_server_installed": self.find_llama_server_binary() is not None,
+            "llama_server_ready": self.is_llama_server_ready(),
+            "llama_building": self._llama_building,
             "status": self._status,
             "last_error": self._last_error,
             "storage_location": cfg.get("qwen_storage_location", "local"),
@@ -590,11 +866,14 @@ class QwenDeploymentManager:
         headers: Dict[str, str],
         dest_file: Path,
         aria2_bin: Optional[str],
+        task: Optional[Dict[str, Any]] = None,
+        step_prefix: str = "",
     ) -> None:
         if aria2_bin:
             cmd = [
                 aria2_bin,
                 "--console-log-level=warn",
+                "--summary-interval=1",
                 "--download-result=hide",
                 "-x",
                 "16",
@@ -613,7 +892,26 @@ class QwenDeploymentManager:
             for hk, hv in headers.items():
                 cmd.append(f"--header={hk}: {hv}")
             cmd.append(url)
-            rc = subprocess.run(cmd, check=False).returncode
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                m = ARIA2_PROGRESS_RE.search(line)
+                if m and task is not None:
+                    dl_done, dl_total, pct, spd, eta = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5) or "--"
+                    task["detail"] = f"{step_prefix}{dest_file.name}: {dl_done}/{dl_total} ({pct}%) · {spd}/s · ETA {eta}"
+            rc = proc.wait()
             if rc == 0 and dest_file.exists():
                 return
 
@@ -621,9 +919,197 @@ class QwenDeploymentManager:
             with client.stream("GET", url, headers=headers) as resp:
                 if resp.status_code >= 400:
                     raise RuntimeError(f"下载文件 {dest_file.name} 失败 (HTTP {resp.status_code})")
+                total = int(resp.headers.get("content-length") or 0)
+                done = 0
                 with dest_file.open("wb") as fp:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 512):
                         fp.write(chunk)
+                        done += len(chunk)
+                        if task is not None and total > 0:
+                            pct = int(done / total * 100)
+                            task["detail"] = f"{step_prefix}{dest_file.name}: {done / (1024**3):.2f}/{total / (1024**3):.2f}GB ({pct}%)"
+
+    @staticmethod
+    def expand_split_gguf_urls(raw_urls: List[str], auto_complete: bool = True) -> List[str]:
+        """Normalize URLs and optionally expand '...-00001-of-0000N.gguf' into all N shard URLs."""
+        cleaned: List[str] = []
+        for u in raw_urls:
+            s = u.strip()
+            if not s:
+                continue
+            if "huggingface.co/" in s and "/blob/" in s:
+                s = s.replace("/blob/", "/resolve/", 1)
+            if s not in cleaned:
+                cleaned.append(s)
+
+        if auto_complete and len(cleaned) == 1 and cleaned[0].startswith(("http://", "https://")):
+            m = SHARD_FIRST_RE.match(cleaned[0])
+            if m:
+                prefix, first_idx_str, mid_suffix, count_str, query = (
+                    m.group(1),
+                    m.group(2),
+                    m.group(3),
+                    m.group(4),
+                    m.group(5) or "",
+                )
+                total_shards = int(count_str)
+                width = len(first_idx_str)
+                if 2 <= total_shards <= 32:
+                    cleaned = [
+                        f"{prefix}{str(i).zfill(width)}{mid_suffix}{query}"
+                        for i in range(1, total_shards + 1)
+                    ]
+        return cleaned
+
+    def deploy_modular_gguf(
+        self,
+        shard_urls: List[str],
+        alias: Optional[str] = None,
+        auto_complete_shards: bool = True,
+        lora_urls: Optional[List[str]] = None,
+        mmproj_url: Optional[str] = None,
+        ctx_size: int = 131072,
+        n_gpu_layers: int = 99,
+        flash_attn: bool = True,
+        kv_cache_type: str = "q8_0",
+        extra_args: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Zero-copy multi-module GGUF deployment via CUDA llama-server:
+          1. Main model shards (e.g. 00001-of-00002.gguf + 00002-of-00002.gguf)
+          2. Optional Repair LoRA / adapter .gguf files (--lora)
+          3. Optional Multimodal Vision projector mmproj .gguf (--mmproj)
+          4. Default 128K context (131072) with Flash Attention & KV cache quantization
+        """
+        expanded_shards = self.expand_split_gguf_urls(shard_urls, auto_complete=auto_complete_shards)
+        if not expanded_shards:
+            raise ValueError("请至少提供一条主模型 GGUF 分片链接或本地/云盘路径")
+
+        clean_loras = self.expand_split_gguf_urls(lora_urls or [], auto_complete=False)
+        clean_mmproj_list = self.expand_split_gguf_urls([mmproj_url] if mmproj_url else [], auto_complete=False)
+        clean_mmproj = clean_mmproj_list[0] if clean_mmproj_list else None
+
+        first_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(expanded_shards[0]).path.split("/")[-1])).name
+        base_infer = re.sub(r"-0*\d+-of-0*\d+\.gguf$", "", first_name, flags=re.IGNORECASE).replace(".gguf", "")
+        raw_alias = (alias or "").strip() or base_infer or f"qwen-gguf-{int(time.time())}"
+        clean_alias = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_alias).strip("-").lower()
+        gguf_model_id = f"gguf:{clean_alias}"
+
+        task_id = uuid.uuid4().hex[:8]
+        total_items = len(expanded_shards) + len(clean_loras) + (1 if clean_mmproj else 0)
+        task = {
+            "id": task_id,
+            "title": f"部署多模块分片模型 {gguf_model_id} (共 {total_items} 个组件 · {ctx_size // 1024}K 上下文)",
+            "status": "running",
+            "progress": 2.0,
+            "detail": "正在检查 CUDA llama-server 引擎与准备下载队列...",
+            "created_at": time.time(),
+        }
+        with self._lock:
+            self._tasks[task_id] = task
+
+        def _worker() -> None:
+            try:
+                # Step 1: Ensure CUDA llama-server binary exists (auto-builds & caches to Google Drive on Colab Linux)
+                if os.name != "nt" and not self.find_llama_server_binary():
+                    task["detail"] = "首次运行：正在极速编译并缓存 GPU CUDA 版 llama-server..."
+                    self.ensure_llama_server_installed(force_rebuild=False)
+
+                bundle_dir = self.get_gguf_bundles_dir() / clean_alias
+                bundle_dir.mkdir(parents=True, exist_ok=True)
+
+                cfg = settings_manager.get_all()
+                hf_token = (cfg.get("hf_token") or "").strip()
+                headers: Dict[str, str] = {"User-Agent": "Colab-ComfyUI-Hub/1.0"}
+                if hf_token:
+                    headers["Authorization"] = f"Bearer {hf_token}"
+                aria2_bin = shutil.which("aria2c")
+
+                def _resolve_item(src: str, step_idx: int, role_label: str) -> Path:
+                    p = Path(src)
+                    if p.exists():
+                        self.log(f"使用已有本地/云盘 {role_label}: {p}")
+                        return p.resolve()
+                    fname = Path(urllib.parse.unquote(urllib.parse.urlsplit(src).path.split("/")[-1])).name
+                    if not fname.lower().endswith(".gguf"):
+                        fname = f"{fname}.gguf"
+                    dest = bundle_dir / fname
+                    if dest.exists() and dest.stat().st_size > 1024 * 1024 and not Path(str(dest) + ".aria2").exists():
+                        self.log(f"检测到已完整下载的 {role_label}，跳过重复拉取: {dest.name}")
+                        return dest.resolve()
+                    prefix = f"[{step_idx}/{total_items} {role_label}] "
+                    self.log(f"开始极速拉取 {role_label} ({step_idx}/{total_items}): {fname}")
+                    self._fetch_single_file(src, headers, dest, aria2_bin, task=task, step_prefix=prefix)
+                    return dest.resolve()
+
+                step_counter = 0
+                shard_paths: List[str] = []
+                for idx, s_url in enumerate(expanded_shards, start=1):
+                    step_counter += 1
+                    task["progress"] = round((step_counter - 1) / total_items * 92.0 + 3.0, 1)
+                    sp = _resolve_item(s_url, step_counter, f"主模型分片#{idx}")
+                    shard_paths.append(str(sp))
+
+                lora_paths: List[str] = []
+                for idx, l_url in enumerate(clean_loras, start=1):
+                    step_counter += 1
+                    task["progress"] = round((step_counter - 1) / total_items * 92.0 + 3.0, 1)
+                    lp = _resolve_item(l_url, step_counter, f"Repair/LoRA#{idx}")
+                    lora_paths.append(str(lp))
+
+                mmproj_path: Optional[str] = None
+                if clean_mmproj:
+                    step_counter += 1
+                    task["progress"] = round((step_counter - 1) / total_items * 92.0 + 3.0, 1)
+                    mp = _resolve_item(clean_mmproj, step_counter, "视觉模块(mmproj)")
+                    mmproj_path = str(mp)
+
+                # Pick entry shard (-00001-of-...gguf if present, else first shard)
+                entry_shard = shard_paths[0]
+                for sp in shard_paths:
+                    if re.search(r"-0*1-of-0*\d+\.gguf$", sp, re.IGNORECASE):
+                        entry_shard = sp
+                        break
+
+                all_files = [*shard_paths, *lora_paths, *([mmproj_path] if mmproj_path else [])]
+                total_bytes = sum(Path(fp).stat().st_size for fp in all_files if Path(fp).exists())
+
+                existing = [x for x in self._load_registered_llamacpp_models() if x.get("name") != gguf_model_id]
+                existing.insert(
+                    0,
+                    {
+                        "name": gguf_model_id,
+                        "bundle_dir": str(bundle_dir),
+                        "entry_shard_path": entry_shard,
+                        "shard_paths": shard_paths,
+                        "lora_paths": lora_paths,
+                        "mmproj_path": mmproj_path,
+                        "ctx_size": max(2048, int(ctx_size or 131072)),
+                        "n_gpu_layers": int(n_gpu_layers),
+                        "flash_attn": bool(flash_attn),
+                        "kv_cache_type": kv_cache_type or "q8_0",
+                        "extra_args": (extra_args or "").strip(),
+                        "size_gb": round(total_bytes / (1024 ** 3), 2),
+                        "registered_at": time.time(),
+                    },
+                )
+                self._save_registered_llamacpp_models(existing)
+
+                task["progress"] = 100.0
+                task["status"] = "completed"
+                task["detail"] = (
+                    f"部署就绪 ({round(total_bytes / (1024 ** 3), 2)} GB · {len(shard_paths)} 分片"
+                    f"{f' + {len(lora_paths)} LoRA' if lora_paths else ''}"
+                    f"{' + 视觉mmproj' if mmproj_path else ''} · {ctx_size // 1024}K 上下文)！切到对话页即可零拷贝启动推理。"
+                )
+                self.log(f"多模块 GGUF 模型 {gguf_model_id} 已全部落盘就绪（原地零拷贝，无双倍空间占用）！")
+            except Exception as exc:
+                task["status"] = "error"
+                task["detail"] = str(exc)
+                self.log(f"部署多模块 GGUF 失败: {exc}", level="error")
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return task
 
     def import_custom_hf_model(
         self,
@@ -792,6 +1278,19 @@ class QwenDeploymentManager:
         self._save_registered_hf_models(existing)
 
     def delete_model(self, name: str) -> bool:
+        if name.startswith("gguf:"):
+            if self._active_llama_model == name:
+                self.unload_vram()
+            items = self._load_registered_llamacpp_models()
+            target_item = next((x for x in items if x.get("name") == name), None)
+            filtered = [x for x in items if x.get("name") != name]
+            self._save_registered_llamacpp_models(filtered)
+            if target_item and target_item.get("bundle_dir"):
+                bdir = Path(target_item["bundle_dir"]).resolve()
+                if bdir.exists() and str(bdir).startswith(str(self.get_gguf_bundles_dir().resolve())):
+                    shutil.rmtree(bdir, ignore_errors=True)
+            return len(filtered) != len(items)
+
         if name.startswith("hf:"):
             items = self._load_registered_hf_models()
             filtered = [x for x in items if x.get("name") != name]
@@ -803,6 +1302,103 @@ class QwenDeploymentManager:
         with httpx.Client(timeout=10.0, trust_env=False) as client:
             r = client.request("DELETE", f"http://127.0.0.1:{OLLAMA_PORT}/api/delete", json={"name": name})
             return r.status_code == 200
+
+    # ---------- Ensure Direct llama-server (Multi-Shard GGUF + LoRA + mmproj) ----------
+    def _ensure_llama_server_loaded(self, gguf_model_name: str, requested_ctx: Optional[int] = None) -> Dict[str, Any]:
+        reg_map = {x["name"]: x for x in self._load_registered_llamacpp_models()}
+        entry = reg_map.get(gguf_model_name)
+        if not entry:
+            raise RuntimeError(f"未找到注册的多模块 GGUF 模型: {gguf_model_name}")
+
+        if self._active_llama_model == gguf_model_name and self.is_llama_server_ready():
+            return entry
+
+        # Evict any resident Ollama/HF/previous llama-server model first so 60GB+ weights get clean GPU VRAM
+        self.unload_vram()
+        llama_bin = self.ensure_llama_server_installed(force_rebuild=False)
+
+        ctx_val = int(requested_ctx or entry.get("ctx_size") or 131072)
+        cmd: List[str] = [
+            llama_bin,
+            "-m",
+            entry["entry_shard_path"],
+            "--ctx-size",
+            str(ctx_val),
+            "--parallel",
+            "1",
+            "-ngl",
+            str(entry.get("n_gpu_layers", 99)),
+            "--jinja",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(LLAMA_SERVER_PORT),
+        ]
+        if entry.get("flash_attn", True):
+            cmd.extend(["--flash-attn", "on"])
+
+        kv_t = (entry.get("kv_cache_type") or "q8_0").strip()
+        if kv_t and kv_t != "f16":
+            cmd.extend(["--cache-type-k", kv_t, "--cache-type-v", kv_t])
+
+        for lp in entry.get("lora_paths", []):
+            if lp and Path(lp).exists():
+                cmd.extend(["--lora", lp])
+
+        mmproj = entry.get("mmproj_path")
+        if mmproj and Path(mmproj).exists():
+            cmd.extend(["--mmproj", mmproj])
+
+        extra = (entry.get("extra_args") or "").strip()
+        if extra:
+            import shlex
+
+            try:
+                cmd.extend(shlex.split(extra))
+            except ValueError:
+                pass
+
+        self.log(f"正在启动 llama-server 加载 {gguf_model_name} (上下文 {ctx_val} tokens): {' '.join(cmd)}")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        with self._lock:
+            self._llama_proc = proc
+            self._active_llama_model = gguf_model_name
+
+        def _watch_llama() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    if "/health" in line:
+                        continue
+                    self.log(line)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    if self._llama_proc is proc:
+                        self._llama_proc = None
+                        self._active_llama_model = None
+
+        threading.Thread(target=_watch_llama, daemon=True).start()
+
+        # Wait up to 300s for large 60GB+ shards to map into GPU VRAM
+        for _ in range(300):
+            if proc.poll() is not None:
+                raise RuntimeError(f"llama-server 启动异常退出 (code={proc.returncode})，请检查 Qwen 引擎日志（如显存余量或分片完整性）")
+            if self.is_llama_server_ready():
+                self.log(f"llama-server 模型 {gguf_model_name} 已完成 GPU 显存加载，开始推理！")
+                return entry
+            time.sleep(1.0)
+
+        raise RuntimeError("llama-server 加载大模型超时 (300s)，请查看日志")
 
     # ---------- Ensure Direct HF Subprocess Worker ----------
     def _ensure_hf_worker_loaded(self, hf_model_name: str) -> None:
@@ -852,7 +1448,7 @@ class QwenDeploymentManager:
         temperature: float = 0.7,
         top_p: float = 0.9,
         max_tokens: int = 2048,
-        num_ctx: int = 8192,
+        num_ctx: int = 131072,
         enable_thinking: Optional[bool] = None,
     ) -> Generator[Dict[str, str], None, None]:
         """
@@ -882,6 +1478,59 @@ class QwenDeploymentManager:
                 if cleaned_imgs:
                     msg_obj["images"] = cleaned_imgs
             prepared_msgs.append(msg_obj)
+
+        if model.startswith("gguf:"):
+            self._ensure_llama_server_loaded(model, requested_ctx=num_ctx)
+            oai_msgs: List[Dict[str, Any]] = []
+            for m in prepared_msgs:
+                imgs = m.get("images") or []
+                if imgs:
+                    parts: List[Dict[str, Any]] = [
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+                        for b64 in imgs
+                    ]
+                    if m.get("content"):
+                        parts.append({"type": "text", "text": str(m["content"])})
+                    oai_msgs.append({"role": m["role"], "content": parts})
+                else:
+                    oai_msgs.append({"role": m["role"], "content": str(m.get("content", ""))})
+
+            with httpx.Client(timeout=None, trust_env=False) as client:
+                with client.stream(
+                    "POST",
+                    f"http://127.0.0.1:{LLAMA_SERVER_PORT}/v1/chat/completions",
+                    json={
+                        "model": model,
+                        "messages": oai_msgs,
+                        "temperature": temperature,
+                        "top_p": top_p,
+                        "max_tokens": max_tokens,
+                        "stream": True,
+                    },
+                ) as resp:
+                    if resp.status_code != 200:
+                        err_body = resp.read().decode("utf-8", "replace")
+                        raise RuntimeError(f"llama-server 推理失败 (HTTP {resp.status_code}): {err_body}")
+                    for raw_line in resp.iter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        frame = json.loads(data_str)
+                        choices = frame.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        out_chunk: Dict[str, str] = {}
+                        if delta.get("reasoning_content"):
+                            out_chunk["thinking"] = delta["reasoning_content"]
+                        if delta.get("content"):
+                            out_chunk["content"] = delta["content"]
+                        if out_chunk:
+                            yield out_chunk
+            return
 
         if model.startswith("hf:"):
             self._ensure_hf_worker_loaded(model)

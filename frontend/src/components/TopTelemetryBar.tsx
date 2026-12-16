@@ -183,7 +183,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
 
         {/* Right: Active Downloads, Qwen VRAM Pill & ComfyUI Quick Controls */}
         <div className="flex items-center gap-2.5">
-          {qwen && (qwen.loaded_vram_total_gb > 0 || qwen.ollama_ready) && (
+          {qwen && (qwen.loaded_vram_total_gb > 0 || qwen.ollama_ready || qwen.llama_server_ready) && (
             <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-500/12 border border-violet-400/25 text-xs">
               <button
                 type="button"

@@ -113,11 +113,26 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [temperature, setTemperature] = useState(0.7);
-  const [maxTokens, setMaxTokens] = useState(2048);
-  const [numCtx, setNumCtx] = useState(8192);
+  const [maxTokens, setMaxTokens] = useState(4096);
+  const [numCtx, setNumCtx] = useState(131072);
   const [enableThinking, setEnableThinking] = useState(true);
   const [expandedThinks, setExpandedThinks] = useState<Record<number, boolean>>({});
   const [copiedId, setCopiedId] = useState('');
+
+  // Deploy mode switcher: 'modular_gguf' (4-slot split GGUF + LoRA + mmproj) | 'hf_repo'
+  const [deployModeTab, setDeployModeTab] = useState<'modular_gguf' | 'hf_repo'>('modular_gguf');
+
+  // 4-Module Split GGUF state (default 128K context = 131072)
+  const [shardUrlsText, setShardUrlsText] = useState('');
+  const [autoCompleteShards, setAutoCompleteShards] = useState(true);
+  const [loraUrlsText, setLoraUrlsText] = useState('');
+  const [mmprojUrlInput, setMmprojUrlInput] = useState('');
+  const [ggufAliasInput, setGgufAliasInput] = useState('');
+  const [ggufCtxSize, setGgufCtxSize] = useState(131072);
+  const [ggufKvType, setGgufKvType] = useState('q8_0');
+  const [ggufNgl, setGgufNgl] = useState(99);
+  const [ggufFlashAttn, setGgufFlashAttn] = useState(true);
+  const [ggufExtraArgs, setGgufExtraArgs] = useState('');
 
   // Custom HF Import state
   const [hfRepoInput, setHfRepoInput] = useState('');
@@ -477,6 +492,67 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
     }
   };
 
+  const handleDeployModularGGUF = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const shards = shardUrlsText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (shards.length === 0) {
+      notify('请至少粘贴一条主模型分片 GGUF 直链或路径', 'error');
+      return;
+    }
+    const loras = loraUrlsText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    setBusy(true);
+    try {
+      await apiFetch('/api/qwen/deploy-modular-gguf', {
+        method: 'POST',
+        body: JSON.stringify({
+          shard_urls: shards,
+          alias: ggufAliasInput.trim() || undefined,
+          auto_complete_shards: autoCompleteShards,
+          lora_urls: loras,
+          mmproj_url: mmprojUrlInput.trim() || undefined,
+          ctx_size: ggufCtxSize,
+          n_gpu_layers: ggufNgl,
+          flash_attn: ggufFlashAttn,
+          kv_cache_type: ggufKvType,
+          extra_args: ggufExtraArgs.trim(),
+        }),
+      });
+      notify('已启动多模块分片 GGUF 并发下载与 128K 部署任务，请在下方查看实时速率！');
+      setShardUrlsText('');
+      setLoraUrlsText('');
+      setMmprojUrlInput('');
+      setGgufAliasInput('');
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBuildLlamaServer = async (force = false) => {
+    setBusy(true);
+    try {
+      await apiFetch('/api/qwen/llama-server/build', {
+        method: 'POST',
+        body: JSON.stringify({ force_rebuild: force }),
+      });
+      notify('已在后台启动 CUDA 版 llama-server 极速编译（完成后将自动缓存至 Google Drive）');
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleImportCustomHF = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!hfRepoInput.trim()) return;
@@ -601,7 +677,32 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
 
         <div className="flex items-center gap-2">
           <span
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border ${
+              qwenState?.llama_server_ready
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : qwenState?.llama_server_installed
+                ? 'bg-indigo-500/10 border-indigo-500/25 text-indigo-300'
+                : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                qwenState?.llama_server_ready
+                  ? 'bg-emerald-400 animate-pulse'
+                  : qwenState?.llama_server_installed
+                  ? 'bg-indigo-400'
+                  : 'bg-zinc-500'
+              }`}
+            />
+            {qwenState?.llama_server_ready
+              ? 'llama-server 推理中'
+              : qwenState?.llama_server_installed
+              ? 'llama-server 已就绪'
+              : 'llama-server 待首次自动构建'}
+          </span>
+
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border ${
               qwenState?.ollama_ready
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                 : 'bg-white/[0.04] border-white/[0.08] text-zinc-400'
@@ -612,7 +713,7 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                 qwenState?.ollama_ready ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-500'
               }`}
             />
-            {qwenState?.ollama_ready ? 'Ollama 引擎运行中' : 'Ollama 未启动'}
+            {qwenState?.ollama_ready ? 'Ollama 运行中' : 'Ollama 未启动'}
           </span>
 
           {(qwenState?.loaded_vram_total_gb || 0) > 0 && (
@@ -731,10 +832,27 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                   <input
                     type="number"
                     value={maxTokens}
-                    onChange={(e) => setMaxTokens(Number(e.target.value) || 2048)}
+                    onChange={(e) => setMaxTokens(Number(e.target.value) || 4096)}
                     className="studio-input w-full py-1 text-xs font-mono"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-zinc-400 mb-1">
+                  上下文窗口长度 (Context Size · 默认 128K)
+                </label>
+                <select
+                  value={numCtx}
+                  onChange={(e) => setNumCtx(Number(e.target.value))}
+                  className="studio-input w-full py-1.5 text-xs font-mono"
+                >
+                  <option value={131072}>131072 (128K 默认长上下文)</option>
+                  <option value={65536}>65536 (64K)</option>
+                  <option value={32768}>32768 (32K)</option>
+                  <option value={16384}>16384 (16K)</option>
+                  <option value={8192}>8192 (8K 省显存)</option>
+                </select>
               </div>
 
               <div className="flex items-center justify-between pt-1">
@@ -766,7 +884,12 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                   >
                     {installedModels.map((m) => (
                       <option key={m.name} value={m.name}>
-                        {m.name} ({m.engine === 'transformers' ? 'Transformers 微调直载' : 'Ollama'}
+                        {m.name} (
+                        {m.engine === 'llamacpp'
+                          ? `llama.cpp 零拷贝 · ${Math.round((m.ctx_size || 131072) / 1024)}K`
+                          : m.engine === 'transformers'
+                          ? 'Transformers 微调直载'
+                          : 'Ollama'}
                         {m.loaded_in_vram ? ` · 显存驻留 ${m.vram_gb}GB` : ''})
                       </option>
                     ))}
@@ -1032,6 +1155,22 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                 <ZapOff className="w-3.5 h-3.5 text-amber-400" />
                 <span>一键清空 Qwen 显存占用</span>
               </button>
+
+              <button
+                type="button"
+                disabled={busy || qwenState?.llama_building}
+                onClick={() => handleBuildLlamaServer(Boolean(qwenState?.llama_server_installed))}
+                className="studio-btn-secondary text-xs"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${qwenState?.llama_building ? 'animate-spin' : ''}`} />
+                <span>
+                  {qwenState?.llama_building
+                    ? '正在编译 CUDA llama-server...'
+                    : qwenState?.llama_server_installed
+                    ? '升级最新版 llama.cpp 引擎'
+                    : '预编译 CUDA llama-server'}
+                </span>
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1068,110 +1207,278 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
             </div>
           </div>
 
-          {/* Row 2: PRIMARY FEATURE - Custom / Fine-Tuned HuggingFace Repo Importer */}
-          <form
-            onSubmit={handleImportCustomHF}
-            className="studio-card p-5 space-y-4 border-indigo-500/30"
-          >
-            <div>
-              <h3 className="text-base font-semibold text-white flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-indigo-400" />
-                <span>部署你自己微调或指定的 HuggingFace 模型仓库（支持私有仓库 & LoRA）</span>
-              </h3>
-              <p className="text-xs text-zinc-400 mt-1">
-                支持直接填入 HuggingFace 仓库 ID（含 Safetensors 完整微调权重或 GGUF）、单个 <span className="font-mono">.gguf</span> 链接，或 Google Drive 中已有的模型目录路径。私有仓库将自动调用你在「模型下载中心」保存的 HF Token 并使用 <span className="font-mono">aria2c</span> 16 线程高速拉取。
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-              <div className="md:col-span-6">
-                <label className="block text-xs text-zinc-300 mb-1">
-                  主模型 HuggingFace 仓库 ID / 链接 / 云盘路径 *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={hfRepoInput}
-                  onChange={(e) => setHfRepoInput(e.target.value)}
-                  placeholder="如: your-name/qwen2.5-7b-finetune 或 /content/drive/MyDrive/my_qwen"
-                  className="studio-input w-full font-mono text-xs"
-                />
-              </div>
-
-              <div className="md:col-span-3">
-                <label className="block text-xs text-zinc-300 mb-1">自定义模型别名</label>
-                <input
-                  type="text"
-                  value={hfAliasInput}
-                  onChange={(e) => setHfAliasInput(e.target.value)}
-                  placeholder="如: my-qwen-ft (可选)"
-                  className="studio-input w-full font-mono text-xs"
-                />
-              </div>
-
-              <div className="md:col-span-3">
-                <label className="block text-xs text-zinc-300 mb-1">部署引擎与精度转换</label>
-                <select
-                  value={hfImportMode}
-                  onChange={(e) => setHfImportMode(e.target.value as any)}
-                  className="studio-input w-full text-xs"
+          {/* Row 2: Custom Deployment Card with Mode Switcher (4-Module Split GGUF vs HF Repo) */}
+          <div className="studio-card p-5 space-y-4 border-indigo-500/30">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
+              <div className="inline-flex rounded-lg bg-[#0a0d14] p-1 border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => setDeployModeTab('modular_gguf')}
+                  className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                    deployModeTab === 'modular_gguf'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
                 >
-                  <option value="ollama_auto">导入 Ollama (FP16 原精度 / GGUF)</option>
-                  <option value="ollama_q8_0">导入 Ollama 并量化为 Q8_0 (推荐)</option>
-                  <option value="ollama_q4_K_M">导入 Ollama 并量化为 Q4_K_M (省显存)</option>
-                  <option value="transformers">
-                    Transformers 原生直载 (免转换·支持 LoRA/VL 微调)
-                  </option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-              <div className="md:col-span-5">
-                <label className="block text-xs text-zinc-400 mb-1">
-                  可选：外挂 LoRA Adapter 仓库 ID 或云盘路径 (若为分离式 LoRA 微调)
-                </label>
-                <input
-                  type="text"
-                  value={hfAdapterInput}
-                  onChange={(e) => setHfAdapterInput(e.target.value)}
-                  placeholder="如: your-name/qwen-lora-adapter (完整合并权重请留空)"
-                  className="studio-input w-full font-mono text-xs"
-                />
-              </div>
-
-              <div className="md:col-span-5">
-                <label className="block text-xs text-zinc-400 mb-1">
-                  可选：内置默认 System Prompt (留空保持纯净微调分布)
-                </label>
-                <input
-                  type="text"
-                  value={hfCustomSys}
-                  onChange={(e) => setHfCustomSys(e.target.value)}
-                  placeholder="可选固化至模型的系统提示词..."
-                  className="studio-input w-full text-xs"
-                />
-              </div>
-
-              <div className="md:col-span-2">
-                <button type="submit" disabled={busy} className="studio-btn-primary w-full">
-                  <span>拉取并部署</span>
+                  🧩 多分片 / 四模块 GGUF 组合部署 (llama.cpp 零拷贝 · 默认 128K)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeployModeTab('hf_repo')}
+                  className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                    deployModeTab === 'hf_repo'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  🧬 HuggingFace 完整微调仓库导入 (Safetensors / 单 GGUF)
                 </button>
               </div>
+              <span className="text-[11px] text-emerald-300/90 font-mono">
+                零双倍空间拷贝 · 原地挂载分片 + Repair LoRA + 视觉 mmproj
+              </span>
             </div>
 
-            {hfImportMode === 'transformers' && (
-              <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={hfLoad4Bit}
-                  onChange={(e) => setHfLoad4Bit(e.target.checked)}
-                  className="rounded border-white/20 bg-black/40 text-indigo-500"
-                />
-                <span>启用 bitsandbytes 4-bit (NF4) 低显存量化加载（若环境已装 bitsandbytes）</span>
-              </label>
+            {deployModeTab === 'modular_gguf' ? (
+              <form onSubmit={handleDeployModularGGUF} className="space-y-4">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  {/* Slot 1: Main Model Shards */}
+                  <div className="lg:col-span-7 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-medium text-zinc-200">
+                        1. 主模型分片直链或云盘路径 *（每行一条，支持 2 个或更多分片）
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-indigo-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoCompleteShards}
+                          onChange={(e) => setAutoCompleteShards(e.target.checked)}
+                          className="rounded border-white/20 bg-black/40 text-indigo-500"
+                        />
+                        <span>仅填 00001 时自动推导补齐全部分片</span>
+                      </label>
+                    </div>
+                    <textarea
+                      rows={3}
+                      required
+                      value={shardUrlsText}
+                      onChange={(e) => setShardUrlsText(e.target.value)}
+                      placeholder={`粘贴全部分片直链（每行一条），例如:\nhttps://huggingface.co/.../Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf\nhttps://huggingface.co/.../Qwen4-35B-A3B-Uncensored-Q8_0-00002-of-00002.gguf`}
+                      className="studio-input w-full font-mono text-xs leading-relaxed"
+                    />
+                  </div>
+
+                  {/* Slots 2 & 3: Repair LoRA + Multimodal Vision mmproj */}
+                  <div className="lg:col-span-5 space-y-3">
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-200 mb-1">
+                        2. Repair LoRA / 附加 GGUF LoRA 直链（可选，推荐填入）
+                      </label>
+                      <input
+                        type="text"
+                        value={loraUrlsText}
+                        onChange={(e) => setLoraUrlsText(e.target.value)}
+                        placeholder="如: https://huggingface.co/.../Qwen4-...-Repair-LoRA.gguf"
+                        className="studio-input w-full font-mono text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-200 mb-1">
+                        3. 视觉识别模块 (mmproj .gguf) 直链（可选，填入后支持看图问答）
+                      </label>
+                      <input
+                        type="text"
+                        value={mmprojUrlInput}
+                        onChange={(e) => setMmprojUrlInput(e.target.value)}
+                        placeholder="如: https://huggingface.co/.../mmproj-Qwen4-35B-A3B-BF16.gguf"
+                        className="studio-input w-full font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Slot 4: 128K Context, KV Cache Quantization & GPU Offload Params */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end pt-1">
+                  <div className="lg:col-span-3">
+                    <label className="block text-xs text-zinc-400 mb-1">自定义模型别名 (可选)</label>
+                    <input
+                      type="text"
+                      value={ggufAliasInput}
+                      onChange={(e) => setGgufAliasInput(e.target.value)}
+                      placeholder="留空自动提取模型名"
+                      className="studio-input w-full font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="lg:col-span-3">
+                    <label className="block text-xs text-zinc-300 mb-1">
+                      默认上下文长度 (--ctx-size)
+                    </label>
+                    <select
+                      value={ggufCtxSize}
+                      onChange={(e) => setGgufCtxSize(Number(e.target.value))}
+                      className="studio-input w-full font-mono text-xs"
+                    >
+                      <option value={131072}>131072 (128K 默认)</option>
+                      <option value={65536}>65536 (64K)</option>
+                      <option value={32768}>32768 (32K)</option>
+                      <option value={16384}>16384 (16K)</option>
+                    </select>
+                  </div>
+
+                  <div className="lg:col-span-2">
+                    <label className="block text-xs text-zinc-400 mb-1">KV Cache 显存精度</label>
+                    <select
+                      value={ggufKvType}
+                      onChange={(e) => setGgufKvType(e.target.value)}
+                      className="studio-input w-full font-mono text-xs"
+                    >
+                      <option value="q8_0">q8_0 (省一半显存·推荐)</option>
+                      <option value="q4_0">q4_0 (极限省显存)</option>
+                      <option value="f16">f16 (原始精度)</option>
+                    </select>
+                  </div>
+
+                  <div className="lg:col-span-2">
+                    <label className="block text-xs text-zinc-400 mb-1">附加参数 (可选)</label>
+                    <input
+                      type="text"
+                      value={ggufExtraArgs}
+                      onChange={(e) => setGgufExtraArgs(e.target.value)}
+                      placeholder="如: --n-cpu-moe 0"
+                      className="studio-input w-full font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="lg:col-span-2">
+                    <button type="submit" disabled={busy} className="studio-btn-primary w-full">
+                      <Rocket className="w-4 h-4" />
+                      <span>拉取并部署</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-5 text-xs text-zinc-400">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ggufFlashAttn}
+                      onChange={(e) => setGgufFlashAttn(e.target.checked)}
+                      className="rounded border-white/20 bg-black/40 text-indigo-500"
+                    />
+                    <span>开启 Flash Attention (--flash-attn on · 128K 长上下文必备)</span>
+                  </label>
+                  <div className="inline-flex items-center gap-2">
+                    <span>GPU 卸载层数 (-ngl):</span>
+                    <input
+                      type="number"
+                      value={ggufNgl}
+                      onChange={(e) => setGgufNgl(Number(e.target.value))}
+                      className="studio-input py-0.5 px-2 w-16 text-xs font-mono text-center"
+                    />
+                  </div>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleImportCustomHF} className="space-y-4">
+                <div>
+                  <p className="text-xs text-zinc-400">
+                    适用于拉取完整的 HuggingFace 微调 Safetensors 仓库（含外挂 PEFT LoRA）或单文件 GGUF。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                  <div className="md:col-span-6">
+                    <label className="block text-xs text-zinc-300 mb-1">
+                      主模型 HuggingFace 仓库 ID / 链接 / 云盘路径 *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={hfRepoInput}
+                      onChange={(e) => setHfRepoInput(e.target.value)}
+                      placeholder="如: your-name/qwen2.5-7b-finetune 或 /content/drive/MyDrive/my_qwen"
+                      className="studio-input w-full font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label className="block text-xs text-zinc-300 mb-1">自定义模型别名</label>
+                    <input
+                      type="text"
+                      value={hfAliasInput}
+                      onChange={(e) => setHfAliasInput(e.target.value)}
+                      placeholder="如: my-qwen-ft (可选)"
+                      className="studio-input w-full font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label className="block text-xs text-zinc-300 mb-1">部署引擎与精度转换</label>
+                    <select
+                      value={hfImportMode}
+                      onChange={(e) => setHfImportMode(e.target.value as any)}
+                      className="studio-input w-full text-xs"
+                    >
+                      <option value="ollama_auto">导入 Ollama (FP16 原精度 / GGUF)</option>
+                      <option value="ollama_q8_0">导入 Ollama 并量化为 Q8_0 (推荐)</option>
+                      <option value="ollama_q4_K_M">导入 Ollama 并量化为 Q4_K_M (省显存)</option>
+                      <option value="transformers">
+                        Transformers 原生直载 (免转换·支持 LoRA/VL 微调)
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                  <div className="md:col-span-5">
+                    <label className="block text-xs text-zinc-400 mb-1">
+                      可选：外挂 LoRA Adapter 仓库 ID 或云盘路径
+                    </label>
+                    <input
+                      type="text"
+                      value={hfAdapterInput}
+                      onChange={(e) => setHfAdapterInput(e.target.value)}
+                      placeholder="如: your-name/qwen-lora-adapter (完整合并权重请留空)"
+                      className="studio-input w-full font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="md:col-span-5">
+                    <label className="block text-xs text-zinc-400 mb-1">
+                      可选：内置默认 System Prompt
+                    </label>
+                    <input
+                      type="text"
+                      value={hfCustomSys}
+                      onChange={(e) => setHfCustomSys(e.target.value)}
+                      placeholder="可选固化至模型的系统提示词..."
+                      className="studio-input w-full text-xs"
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <button type="submit" disabled={busy} className="studio-btn-primary w-full">
+                      <span>拉取并部署</span>
+                    </button>
+                  </div>
+                </div>
+
+                {hfImportMode === 'transformers' && (
+                  <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hfLoad4Bit}
+                      onChange={(e) => setHfLoad4Bit(e.target.checked)}
+                      className="rounded border-white/20 bg-black/40 text-indigo-500"
+                    />
+                    <span>启用 bitsandbytes 4-bit (NF4) 低显存量化加载</span>
+                  </label>
+                )}
+              </form>
             )}
-          </form>
+          </div>
 
           {/* Active Deployment / Pull Tasks */}
           {qwenState?.tasks && qwenState.tasks.length > 0 && (
@@ -1245,15 +1552,25 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                     {installedModels.map((m) => (
                       <tr key={m.name} className="hover:bg-white/[0.02]">
                         <td className="py-2.5 pr-4 font-mono text-zinc-100">{m.name}</td>
-                        <td className="py-2.5 pr-4">
+                        <td className="py-2.5 pr-4 space-x-1.5">
                           <span
                             className={`px-2 py-0.5 rounded text-[11px] ${
-                              m.engine === 'transformers'
+                              m.engine === 'llamacpp'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : m.engine === 'transformers'
                                 ? 'bg-violet-500/20 text-violet-300'
                                 : 'bg-indigo-500/15 text-indigo-300'
                             }`}
                           >
-                            {m.engine === 'transformers' ? 'Transformers 原生直载' : 'Ollama'}
+                            {m.engine === 'llamacpp'
+                              ? `llama.cpp 零拷贝 (${m.shard_count || 1}分片${
+                                  m.lora_count ? `+${m.lora_count}LoRA` : ''
+                                }${m.has_mmproj ? '+视觉' : ''} · ${Math.round(
+                                  (m.ctx_size || 131072) / 1024
+                                )}K)`
+                              : m.engine === 'transformers'
+                              ? 'Transformers 原生直载'
+                              : 'Ollama'}
                           </span>
                         </td>
                         <td className="py-2.5 pr-4 font-mono text-zinc-300">{m.size_gb} GB</td>

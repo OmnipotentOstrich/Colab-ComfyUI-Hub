@@ -34,6 +34,7 @@ COMFY_PORT: int = int(os.environ.get("COMFY_PORT", "8188"))
 COMFY_HOST: str = os.environ.get("COMFY_HOST", "127.0.0.1")
 OLLAMA_PORT: int = int(os.environ.get("OLLAMA_PORT", "11434"))
 HF_WORKER_PORT: int = int(os.environ.get("HF_WORKER_PORT", "11435"))
+LLAMA_SERVER_PORT: int = int(os.environ.get("LLAMA_SERVER_PORT", "11436"))
 
 # Runtime status file (read by Colab .ipynb launcher to display URL & PIN)
 RUNTIME_STATE_DIR: Path = WORKSPACE_ROOT / ".comfy_hub"

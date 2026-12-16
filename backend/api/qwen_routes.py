@@ -31,6 +31,23 @@ class ImportHFModelRequest(BaseModel):
     system_prompt: str = ""
 
 
+class DeployModularGGUFRequest(BaseModel):
+    shard_urls: List[str]
+    alias: Optional[str] = None
+    auto_complete_shards: bool = True
+    lora_urls: List[str] = Field(default_factory=list)
+    mmproj_url: Optional[str] = None
+    ctx_size: int = 131072
+    n_gpu_layers: int = 99
+    flash_attn: bool = True
+    kv_cache_type: str = "q8_0"
+    extra_args: str = ""
+
+
+class BuildLlamaServerRequest(BaseModel):
+    force_rebuild: bool = False
+
+
 class DeleteQwenModelRequest(BaseModel):
     name: str
 
@@ -41,7 +58,7 @@ class QwenChatStreamRequest(BaseModel):
     temperature: float = 0.7
     top_p: float = 0.9
     max_tokens: int = 2048
-    num_ctx: int = 8192
+    num_ctx: int = 131072
     enable_thinking: Optional[bool] = None
 
 
@@ -120,6 +137,34 @@ def import_custom_hf(body: ImportHFModelRequest) -> Dict[str, Any]:
             system_prompt=body.system_prompt,
         )
         return {"ok": True, "task": task}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@qwen_router.post("/deploy-modular-gguf")
+def deploy_modular_gguf_route(body: DeployModularGGUFRequest) -> Dict[str, Any]:
+    try:
+        task = qwen_manager.deploy_modular_gguf(
+            shard_urls=body.shard_urls,
+            alias=body.alias,
+            auto_complete_shards=body.auto_complete_shards,
+            lora_urls=body.lora_urls,
+            mmproj_url=body.mmproj_url,
+            ctx_size=body.ctx_size,
+            n_gpu_layers=body.n_gpu_layers,
+            flash_attn=body.flash_attn,
+            kv_cache_type=body.kv_cache_type,
+            extra_args=body.extra_args,
+        )
+        return {"ok": True, "task": task}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@qwen_router.post("/llama-server/build")
+def build_llama_server_route(body: BuildLlamaServerRequest) -> Dict[str, Any]:
+    try:
+        return {"ok": True, "task": qwen_manager.build_llama_server_async(force_rebuild=body.force_rebuild)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
