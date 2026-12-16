@@ -63,11 +63,11 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   const activeDownloads = downloads.filter((d) => d.status === 'downloading' || d.status === 'queued');
   const comfyStatus = comfy?.status || 'stopped';
   const comfyUrl =
-    tunnels?.comfy?.public_url ||
     tunnels?.comfy?.colab_proxy_url ||
     (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
       ? tunnels?.local_comfy_url
-      : null);
+      : null) ||
+    tunnels?.comfy?.public_url;
 
   const statusMeta: Record<string, { dot: string; label: string }> = {
     running: { dot: 'bg-emerald-400 animate-pulse', label: 'ComfyUI 运行中' },

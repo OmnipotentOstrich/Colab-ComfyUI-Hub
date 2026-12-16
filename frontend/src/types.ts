@@ -87,7 +87,7 @@ export interface QwenInstalledModel {
 export interface QwenTask {
   id: string;
   title: string;
-  status: 'running' | 'completed' | 'error';
+  status: 'running' | 'completed' | 'error' | 'cancelled';
   progress: number;
   detail: string;
   created_at: number;
@@ -154,6 +154,7 @@ export interface HubSettings {
   enable_gdrive_output: boolean;
   enable_gdrive_nodes?: boolean;
   auto_start_tunnel: boolean;
+  auto_start_comfy_tunnel: boolean;
   default_download_target: 'local' | 'gdrive';
   has_hf_token: boolean;
   hf_token_preview: string;
@@ -297,6 +298,7 @@ export interface StudioJob {
   current_node: string | null;
   current_node_title: string;
   used_seeds: Record<string, number>;
+  live_preview?: string | null;
   outputs: StudioJobOutput[];
   error: string | null;
   started_at: number;

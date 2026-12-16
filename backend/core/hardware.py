@@ -1,7 +1,8 @@
-import os
 import platform
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -156,6 +157,24 @@ def _disk_stats(path: Path) -> Optional[Dict[str, Any]]:
         }
     except Exception:
         return None
+
+
+_TELEMETRY_LOCK = threading.Lock()
+_CACHED_TELEMETRY: Optional[Dict[str, Any]] = None
+_CACHED_TS: float = 0.0
+
+
+def get_cached_telemetry(max_age: float = 2.2) -> Dict[str, Any]:
+    global _CACHED_TELEMETRY, _CACHED_TS
+    now = time.time()
+    with _TELEMETRY_LOCK:
+        if _CACHED_TELEMETRY is not None and (now - _CACHED_TS) < max_age:
+            return _CACHED_TELEMETRY
+    fresh = get_system_telemetry()
+    with _TELEMETRY_LOCK:
+        _CACHED_TELEMETRY = fresh
+        _CACHED_TS = time.time()
+    return fresh
 
 
 def get_system_telemetry() -> Dict[str, Any]:

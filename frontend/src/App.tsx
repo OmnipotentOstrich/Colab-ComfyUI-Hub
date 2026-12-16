@@ -341,6 +341,7 @@ export const App: React.FC = () => {
             <QuickStudioPage
               comfy={comfy}
               latestJobEvent={latestJobEvent}
+              onActiveJobChange={setLatestJobEvent}
               incomingPrompt={incomingStudioPrompt}
               onConsumeIncomingPrompt={() => setIncomingStudioPrompt(null)}
               notify={notify}

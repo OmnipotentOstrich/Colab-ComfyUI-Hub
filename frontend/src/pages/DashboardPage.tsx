@@ -14,6 +14,7 @@ import {
   KeyRound,
   Sparkles,
   CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 import {
   ComfyStatus,
@@ -57,9 +58,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [gdriveModels, setGdriveModels] = useState(settings?.enable_gdrive_models ?? true);
   const [gdriveOutput, setGdriveOutput] = useState(settings?.enable_gdrive_output ?? true);
   const [gdriveNodes, setGdriveNodes] = useState(settings?.enable_gdrive_nodes ?? true);
-  const [autoTunnel, setAutoTunnel] = useState(settings?.auto_start_tunnel ?? false);
+  const [autoTunnel, setAutoTunnel] = useState(settings?.auto_start_comfy_tunnel ?? false);
   const [newPin, setNewPin] = useState('');
   const [busy, setBusy] = useState(false);
+  const [updatingHub, setUpdatingHub] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
 
   useEffect(() => {
@@ -70,7 +72,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       setGdriveModels(settings.enable_gdrive_models);
       setGdriveOutput(settings.enable_gdrive_output);
       setGdriveNodes(settings.enable_gdrive_nodes ?? true);
-      setAutoTunnel(settings.auto_start_tunnel);
+      setAutoTunnel(settings.auto_start_comfy_tunnel);
     }
   }, [settings]);
 
@@ -133,7 +135,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           enable_gdrive_models: gdriveModels,
           enable_gdrive_output: gdriveOutput,
           enable_gdrive_nodes: gdriveNodes,
-          auto_start_tunnel: autoTunnel,
+          auto_start_comfy_tunnel: autoTunnel,
         }),
       });
       notify('配置已保存！若 ComfyUI 正在运行，重启后生效');
@@ -174,6 +176,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         body: JSON.stringify({ new_pin: targetPin }),
       });
       setStoredToken(res.token || '');
+      if (!res.auth_enabled) setAutoTunnel(false);
+      onRefreshOverview();
       setNewPin('');
       notify(res.auth_enabled ? '访问口令已更新' : '已切换为免口令访问模式');
     } catch (err: any) {
@@ -181,6 +185,46 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSelfUpdateHub = async () => {
+    setUpdatingHub(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        updated: boolean;
+        restarting: boolean;
+        message: string;
+      }>('/api/system/self-update', { method: 'POST' });
+      notify(res.message);
+      if (res.restarting) {
+        // Wait for Colab supervisor to hot-respawn uvicorn, then reload page
+        const waitReady = async () => {
+          for (let i = 0; i < 20; i += 1) {
+            await new Promise((r) => setTimeout(r, 1200));
+            try {
+              const ping = await fetch('/api/auth/status', { credentials: 'include' });
+              if (ping.ok) {
+                window.location.reload();
+                return;
+              }
+            } catch {
+              // still restarting
+            }
+          }
+          setUpdatingHub(false);
+        };
+        setTimeout(waitReady, 1500);
+        return;
+      }
+      if (res.updated) {
+        setTimeout(() => window.location.reload(), 900);
+        return;
+      }
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+    setUpdatingHub(false);
   };
 
   const comfyStatus = comfy?.status || 'stopped';
@@ -205,6 +249,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 </div>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy || updatingHub}
+                  onClick={handleSelfUpdateHub}
+                  title="免中断运行中的 ComfyUI 与 Qwen 模型，直接从 GitHub 拉取管理台最新代码并热刷新"
+                  className="studio-btn-secondary text-xs py-1 px-2.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${updatingHub ? 'animate-spin' : ''}`} />
+                  <span>{updatingHub ? '拉取更新中...' : '在线更新管理台'}</span>
+                </button>
                 {comfy?.installed ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                     <CheckCircle2 className="w-3.5 h-3.5" />
@@ -325,7 +379,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               </div>
               <div>
                 <h2 className="text-base font-semibold text-white">双 Cloudflare 独立穿透隧道</h2>
-                <p className="text-xs text-zinc-400">独立域名确保所有第三方自定义节点 100% 兼容</p>
+                <p className="text-xs text-zinc-400">画布公网入口单独验证管理台 PIN，关闭口令时自动断开</p>
               </div>
             </div>
 
@@ -502,7 +556,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 onChange={(e) => setAutoTunnel(e.target.checked)}
                 className="rounded border-white/20 bg-black/40 text-indigo-500"
               />
-              <span>启动 ComfyUI 时自动拉起专属 Cloudflare 隧道</span>
+              <span>启动 ComfyUI 时开启公网画布（需 PIN，默认关闭）</span>
             </label>
 
             <label className="flex items-center gap-2.5 bg-white/[0.02] border border-white/[0.06] rounded-lg p-2.5 cursor-pointer">

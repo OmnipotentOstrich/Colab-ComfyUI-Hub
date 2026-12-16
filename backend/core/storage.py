@@ -1,12 +1,18 @@
+import filecmp
+import logging
 import os
 import re
 import shutil
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
 
 from backend.core.config import COMFY_DIR, RUNTIME_STATE_DIR, WORKSPACE_ROOT, settings_manager
+
+logger = logging.getLogger(__name__)
 
 MODEL_SUBDIRS: List[str] = [
     "checkpoints",
@@ -53,6 +59,8 @@ def sanitize_model_subdir(subdir: str) -> str:
 class HybridStorageManager:
     """Manages Colab fast temporary disk + Google Drive selective persistence & zero-copy extra_model_paths.yaml."""
 
+    _workflow_lock = threading.Lock()
+
     def ensure_directories(self) -> Dict[str, str]:
         WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
         RUNTIME_STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -60,8 +68,11 @@ class HybridStorageManager:
         local_output = COMFY_DIR / "output"
         local_input = COMFY_DIR / "input"
         local_workflows = COMFY_DIR / "user" / "default" / "workflows"
-        for d in [local_output, local_input, local_workflows]:
+        for d in [local_output, local_input]:
             d.mkdir(parents=True, exist_ok=True)
+        with self._workflow_lock:
+            if not local_workflows.is_symlink():
+                local_workflows.mkdir(parents=True, exist_ok=True)
         for sub in MODEL_SUBDIRS:
             (COMFY_DIR / "models" / sub).mkdir(parents=True, exist_ok=True)
 
@@ -81,7 +92,12 @@ class HybridStorageManager:
                 (hub_dir / "models" / msub).mkdir(parents=True, exist_ok=True)
 
             # Sync / link native ComfyUI workflows folder on POSIX (Colab Linux)
-            self._sync_workflows_link(local_workflows, hub_dir / "workflows")
+            if os.name != "nt":
+                with self._workflow_lock:
+                    try:
+                        self._sync_workflows_link(local_workflows, hub_dir / "workflows")
+                    except (OSError, RuntimeError) as exc:
+                        logger.warning("工作流迁移未完成，原文件已保留，请检查本地工作流目录及备份: %s", exc)
             # Auto-symlink all Google Drive models into /content/ComfyUI/models/* so third-party nodes (like LLM/Florence2/InsightFace) that ignore extra_model_paths.yaml also find them!
             if settings_manager.get_all().get("enable_gdrive_models", True):
                 self.sync_gdrive_models_symlinks()
@@ -134,23 +150,59 @@ class HybridStorageManager:
                     pass
         return linked_count
 
+    def _merge_workflows(self, source: Path, target: Path) -> None:
+        if target.is_symlink():
+            raise OSError(f"云盘工作流目录包含软链接: {target}")
+        target.mkdir(exist_ok=True)
+        for item in source.iterdir():
+            if item.is_symlink():
+                raise OSError(f"本地工作流包含软链接: {item}")
+            dest = target / item.name
+            if item.is_dir():
+                self._merge_workflows(item, dest)
+                continue
+            if not item.is_file():
+                raise OSError(f"不支持的工作流文件: {item}")
+
+            # Never overwrite a cloud version. A retry reuses an identical conflict copy.
+            index = 0
+            while dest.exists() or dest.is_symlink():
+                if not dest.is_symlink() and dest.is_file() and filecmp.cmp(item, dest, shallow=False):
+                    break
+                index += 1
+                dest = target / f"{item.stem}.local-{index}{item.suffix}"
+            else:
+                # Only clean up a file that this attempt created exclusively.
+                out = dest.open("xb")
+                try:
+                    with out, item.open("rb") as src:
+                        shutil.copyfileobj(src, out)
+                    if not filecmp.cmp(item, dest, shallow=False):
+                        raise OSError(f"云盘工作流校验失败: {dest}")
+                except OSError:
+                    dest.unlink(missing_ok=True)
+                    raise
+
     def _sync_workflows_link(self, local_wf: Path, gdrive_wf: Path) -> None:
-        """On Linux/Colab, bridge ComfyUI's native user/default/workflows folder directly into Google Drive."""
-        if os.name == "nt":
+        """Keep the original tree until the merge and link switch have both succeeded."""
+        if local_wf.is_symlink():
+            if local_wf.resolve() != gdrive_wf.resolve():
+                raise OSError(f"已有工作流链接指向其他位置: {local_wf}")
             return
+        if local_wf.resolve().is_relative_to(gdrive_wf.resolve()) or gdrive_wf.resolve().is_relative_to(local_wf.resolve()):
+            raise OSError("本地工作流目录与云盘目录重叠")
+        self._merge_workflows(local_wf, gdrive_wf)
+        backup = local_wf.with_name(f".workflows-backup-{uuid.uuid4().hex}")
+        local_wf.rename(backup)
         try:
-            if local_wf.is_symlink():
-                return
-            if local_wf.exists():
-                for item in local_wf.iterdir():
-                    dest = gdrive_wf / item.name
-                    if not dest.exists() and item.is_file():
-                        shutil.copy2(item, dest)
-                shutil.rmtree(local_wf)
-            local_wf.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(str(gdrive_wf), str(local_wf), target_is_directory=True)
-        except Exception:
-            local_wf.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            backup.rename(local_wf)
+            raise
+        if any(backup.iterdir()):
+            logger.info("原工作流已备份至 %s", backup)
+        else:
+            backup.rmdir()
 
     def get_output_dir(self) -> Path:
         cfg = settings_manager.get_all()
@@ -227,35 +279,24 @@ class HybridStorageManager:
 
         gdrive_models_base = settings_manager.gdrive_hub_dir / "models"
         gdrive_models_base.mkdir(parents=True, exist_ok=True)
-        for sub in MODEL_SUBDIRS:
+        all_subdirs = self.list_available_model_subdirs()
+        for sub in all_subdirs:
             (gdrive_models_base / sub).mkdir(parents=True, exist_ok=True)
 
-        mapping: Dict[str, Any] = {
-            "colab_gdrive_hub": {
-                "base_path": str(gdrive_models_base),
-                "checkpoints": "checkpoints",
-                "diffusion_models": "diffusion_models\nunet",
-                "unet": "unet\ndiffusion_models",
-                "loras": "loras",
-                "vae": "vae",
-                "text_encoders": "text_encoders\nclip",
-                "clip": "clip\ntext_encoders",
-                "LLM": "LLM",
-                "controlnet": "controlnet",
-                "clip_vision": "clip_vision",
-                "upscale_models": "upscale_models",
-                "latent_upscale_models": "latent_upscale_models",
-                "style_models": "style_models",
-                "embeddings": "embeddings",
-                "ipadapter": "ipadapter",
-                "animatediff_models": "animatediff_models",
-                "audio_encoders": "audio_encoders",
-                "sams": "sams",
-                "ultralytics": "ultralytics",
-                "insightface": "insightface",
-                "pulid": "pulid",
-            }
-        }
+        inner_map: Dict[str, Any] = {"base_path": str(gdrive_models_base)}
+        for sub in all_subdirs:
+            if sub == "diffusion_models":
+                inner_map[sub] = "diffusion_models\nunet"
+            elif sub == "unet":
+                inner_map[sub] = "unet\ndiffusion_models"
+            elif sub == "text_encoders":
+                inner_map[sub] = "text_encoders\nclip"
+            elif sub == "clip":
+                inner_map[sub] = "clip\ntext_encoders"
+            else:
+                inner_map[sub] = sub
+
+        mapping: Dict[str, Any] = {"colab_gdrive_hub": inner_map}
         yaml_path.write_text(yaml.safe_dump(mapping, allow_unicode=True, sort_keys=False), encoding="utf-8")
         return yaml_path
 
@@ -279,6 +320,7 @@ class HybridStorageManager:
 
     def get_storage_breakdown(self) -> Dict[str, Any]:
         local_models_bytes = self._dir_size_bytes(COMFY_DIR / "models")
+        qwen_local_bytes = self._dir_size_bytes(RUNTIME_STATE_DIR / "qwen_models")
         comfy_temp_bytes = self._dir_size_bytes(COMFY_DIR / "temp")
         comfy_input_bytes = self._dir_size_bytes(COMFY_DIR / "input")
         downloads_cache_bytes = self._dir_size_bytes(RUNTIME_STATE_DIR / "downloads_tmp")
@@ -287,6 +329,11 @@ class HybridStorageManager:
         output_bytes = self._dir_size_bytes(self.get_output_dir())
         gdrive_models_bytes = (
             self._dir_size_bytes(settings_manager.gdrive_hub_dir / "models")
+            if settings_manager.gdrive_available
+            else 0
+        )
+        qwen_gdrive_bytes = (
+            self._dir_size_bytes(settings_manager.gdrive_hub_dir / "qwen_models")
             if settings_manager.gdrive_available
             else 0
         )
@@ -306,9 +353,17 @@ class HybridStorageManager:
             "items": [
                 {
                     "key": "local_models",
-                    "label": "Colab 临时盘模型 (Models)",
+                    "label": "ComfyUI 临时盘模型 (Models)",
                     "size_mb": _mb(local_models_bytes),
                     "size_gb": _gb(local_models_bytes),
+                    "location": "local",
+                    "cleanable": False,
+                },
+                {
+                    "key": "qwen_local",
+                    "label": "独立 Qwen 大模型库 (Colab 临时盘)",
+                    "size_mb": _mb(qwen_local_bytes),
+                    "size_gb": _gb(qwen_local_bytes),
                     "location": "local",
                     "cleanable": False,
                 },
@@ -322,9 +377,17 @@ class HybridStorageManager:
                 },
                 {
                     "key": "gdrive_models",
-                    "label": "Google Drive 共享模型库",
+                    "label": "ComfyUI 云盘共享模型库",
                     "size_mb": _mb(gdrive_models_bytes),
                     "size_gb": _gb(gdrive_models_bytes),
+                    "location": "gdrive",
+                    "cleanable": False,
+                },
+                {
+                    "key": "qwen_gdrive",
+                    "label": "独立 Qwen 大模型库 (Google Drive 云盘)",
+                    "size_mb": _mb(qwen_gdrive_bytes),
+                    "size_gb": _gb(qwen_gdrive_bytes),
                     "location": "gdrive",
                     "cleanable": False,
                 },
@@ -376,15 +439,15 @@ class HybridStorageManager:
                     except Exception:
                         pass
 
-        # Also clean orphan .aria2 / partial files inside local model directories
-        models_root = COMFY_DIR / "models"
-        if models_root.exists():
-            for aria_file in models_root.rglob("*.aria2"):
-                try:
-                    freed += aria_file.stat().st_size
-                    aria_file.unlink(missing_ok=True)
-                except Exception:
-                    pass
+        # Also clean orphan .aria2 / partial files inside local model directories & Qwen cache
+        for scan_root in [COMFY_DIR / "models", RUNTIME_STATE_DIR / "qwen_models"]:
+            if scan_root.exists():
+                for aria_file in scan_root.rglob("*.aria2"):
+                    try:
+                        freed += aria_file.stat().st_size
+                        aria_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
         return {
             "freed_mb": round(freed / (1024 ** 2), 1),

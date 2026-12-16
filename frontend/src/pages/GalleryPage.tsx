@@ -13,7 +13,7 @@ import {
   CheckSquare,
 } from 'lucide-react';
 import { GalleryItem, StorageBreakdownItem } from '../types';
-import { apiFetch, downloadZipBlob, withAuthUrl } from '../services/api';
+import { apiFetch, downloadZipBlob } from '../services/api';
 
 interface GalleryPageProps {
   onRefreshOverview: () => void;
@@ -293,7 +293,7 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({ onRefreshOverview, not
                       {item.kind === 'video' ? (
                         <div className="relative w-full h-full flex items-center justify-center">
                           <video
-                            src={withAuthUrl(item.url)}
+                            src={item.url}
                             muted
                             loop
                             onMouseEnter={(e) => e.currentTarget.play()}
@@ -306,7 +306,7 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({ onRefreshOverview, not
                         </div>
                       ) : (
                         <img
-                          src={withAuthUrl(item.url)}
+                          src={item.url}
                           alt={item.filename}
                           loading="lazy"
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -409,7 +409,7 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({ onRefreshOverview, not
             <div className="lg:col-span-8 bg-[#05070b] flex items-center justify-center p-4 max-h-[85vh]">
               {inspectItem.kind === 'video' ? (
                 <video
-                  src={withAuthUrl(inspectItem.url)}
+                  src={inspectItem.url}
                   controls
                   autoPlay
                   loop
@@ -417,7 +417,7 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({ onRefreshOverview, not
                 />
               ) : (
                 <img
-                  src={withAuthUrl(inspectItem.url)}
+                  src={inspectItem.url}
                   alt={inspectItem.filename}
                   className="max-w-full max-h-[78vh] object-contain"
                 />
@@ -493,7 +493,7 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({ onRefreshOverview, not
 
               <div className="pt-3 border-t border-white/[0.08] flex items-center gap-2">
                 <a
-                  href={withAuthUrl(inspectItem.url)}
+                  href={inspectItem.url}
                   download={inspectItem.filename}
                   className="studio-btn-primary flex-1 text-xs"
                 >

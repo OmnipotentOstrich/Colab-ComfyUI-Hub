@@ -49,7 +49,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "enable_gdrive_models": True,
     "enable_gdrive_output": True,
     "enable_gdrive_nodes": True,
-    "auto_start_tunnel": IS_COLAB,
+    "auto_start_tunnel": False,
+    "auto_start_comfy_tunnel": False,
     "default_download_target": "local",  # local (Colab fast disk) | gdrive
     "qwen_storage_location": "local",  # local | gdrive
     "qwen_api_key": "",
@@ -148,7 +149,7 @@ def resolve_initial_pin() -> str:
         return ""
     if raw:
         return raw
-    # Generate a readable 6-digit PIN and persist across hot-reloads in status file if already generated
+    # Generate a readable 8-char alphanumeric PIN (no ambiguous 0/O/1/I) and persist across hot-reloads
     if STATUS_FILE_PATH.exists():
         try:
             existing = json.loads(STATUS_FILE_PATH.read_text(encoding="utf-8")).get("access_pin")
@@ -156,7 +157,8 @@ def resolve_initial_pin() -> str:
                 return str(existing)
         except Exception:
             pass
-    return f"{secrets.randbelow(900000) + 100000}"
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    return "".join(secrets.choice(alphabet) for _ in range(8))
 
 
 settings_manager = SettingsManager()

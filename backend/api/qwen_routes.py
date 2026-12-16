@@ -169,6 +169,16 @@ def build_llama_server_route(body: BuildLlamaServerRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@qwen_router.post("/tasks/{task_id}/cancel")
+def cancel_qwen_task(task_id: str) -> Dict[str, Any]:
+    return {"ok": qwen_manager.cancel_task(task_id)}
+
+
+@qwen_router.post("/tasks/clear")
+def clear_qwen_tasks() -> Dict[str, Any]:
+    return {"ok": True, "cleared": qwen_manager.clear_finished_tasks()}
+
+
 @qwen_router.post("/models/delete")
 def delete_qwen_model(body: DeleteQwenModelRequest) -> Dict[str, Any]:
     try:

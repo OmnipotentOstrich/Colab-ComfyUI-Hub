@@ -19,13 +19,6 @@ export function setStoredToken(token: string) {
   }
 }
 
-export function withAuthUrl(path: string): string {
-  const tok = getStoredToken();
-  if (!tok) return path;
-  const sep = path.includes('?') ? '&' : '?';
-  return `${path}${sep}token=${encodeURIComponent(tok)}`;
-}
-
 export async function apiFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   const tok = getStoredToken();
@@ -108,9 +101,7 @@ export function createRealtimeSocket(onMessage: (msg: any) => void): () => void 
   const connect = () => {
     if (closedByCaller) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const tok = getStoredToken();
-    const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
-    ws = new WebSocket(`${proto}//${window.location.host}/api/ws${qs}`);
+    ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
 
     ws.onmessage = (ev) => {
       try {

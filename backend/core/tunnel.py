@@ -72,7 +72,8 @@ class DualTunnelManager:
     def __init__(self) -> None:
         self.tunnels: Dict[str, TunnelProcess] = {
             "hub": TunnelProcess("hub", HUB_PORT, "HUB_COLAB_PROXY_URL"),
-            "comfy": TunnelProcess("comfy", COMFY_PORT, "COMFY_COLAB_PROXY_URL"),
+            # Populated only after the authenticated loopback proxy is listening.
+            "comfy": TunnelProcess("comfy", 0, "COMFY_COLAB_PROXY_URL"),
             "qwen": TunnelProcess("qwen", QWEN_API_PORT, "QWEN_COLAB_PROXY_URL"),
         }
         ext_url = os.environ.get("HUB_EXTERNAL_URL", "").strip()
@@ -126,6 +127,12 @@ class DualTunnelManager:
                 except Exception:
                     pass
 
+    def require_comfy_gateway(self) -> None:
+        if not auth_manager.auth_enabled:
+            raise ValueError("开启原生画布公网访问前，请先启用管理台访问口令")
+        if self.tunnels["comfy"].local_port in (0, COMFY_PORT):
+            raise ValueError("画布鉴权服务尚未就绪，无法开启公网隧道")
+
     def start_tunnel(self, name: str, provider: str = "auto") -> Dict[str, Any]:
         """
         provider: 'auto' (Cloudflare HTTP/2 IPv4 first, auto-fallback to localhost.run SSH after 14s or on 429 error)
@@ -137,6 +144,8 @@ class DualTunnelManager:
 
         tunnel = self.tunnels[name]
         with tunnel._lock:
+            if name == "comfy":
+                self.require_comfy_gateway()
             if tunnel.process is not None and tunnel.process.poll() is None and tunnel.status in ("starting", "running"):
                 if provider == "auto" or provider == tunnel.provider:
                     return tunnel.to_dict()

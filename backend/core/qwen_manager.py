@@ -11,7 +11,7 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Deque, Dict, Generator, List, Optional, Tuple
+from typing import Any, Deque, Dict, Generator, List, Optional
 
 import httpx
 
@@ -24,12 +24,17 @@ from backend.core.config import (
     RUNTIME_STATE_DIR,
     settings_manager,
 )
+from backend.core.download_auth import download_headers, safe_for_aria2
 from backend.core.hardware import probe_gpu
 
 ARIA2_PROGRESS_RE = re.compile(
     r"\[#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)\((\d+)%\).*?DL:([0-9.]+[A-Za-z]+)(?:\s+ETA:([0-9A-Za-z]+))?\]"
 )
 SHARD_FIRST_RE = re.compile(r"^(.*-)(0*1)(-of-(0*\d+)\.gguf)(\?.*)?$", re.IGNORECASE)
+
+
+class _QwenTaskCancelled(Exception):
+    pass
 
 
 def _clean_alias_name(raw: str) -> str:
@@ -62,8 +67,71 @@ class QwenDeploymentManager:
         self._last_error: Optional[str] = None
         self._active_storage_path: Optional[str] = None
         self._tasks: Dict[str, Dict[str, Any]] = {}
+        self._cancelled_tasks: set[str] = set()
+        self._task_procs: Dict[str, subprocess.Popen] = {}
         self._logs: Deque[Dict[str, Any]] = collections.deque(maxlen=600)
         self._log_seq: int = 0
+
+    def _register_task(self, task: Dict[str, Any]) -> None:
+        tid = task["id"]
+        with self._lock:
+            self._tasks[tid] = task
+            self._cancelled_tasks.discard(tid)
+
+    def _is_task_cancelled(self, task: Optional[Dict[str, Any]]) -> bool:
+        if not task or not task.get("id"):
+            return False
+        return task["id"] in self._cancelled_tasks
+
+    def _raise_if_cancelled(self, task: Optional[Dict[str, Any]]) -> None:
+        if self._is_task_cancelled(task):
+            raise _QwenTaskCancelled("任务已手动取消")
+
+    def cancel_task(self, task_id: str) -> bool:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task or task.get("status") != "running":
+                return False
+            self._cancelled_tasks.add(task_id)
+            proc = self._task_procs.pop(task_id, None)
+            task["status"] = "cancelled"
+            task["detail"] = "正在中止下载并清理未完成临时文件..."
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return True
+
+    def clear_finished_tasks(self) -> int:
+        removed = 0
+        with self._lock:
+            for tid in list(self._tasks.keys()):
+                if self._tasks[tid].get("status") in ("completed", "error", "cancelled"):
+                    self._tasks.pop(tid, None)
+                    self._cancelled_tasks.discard(tid)
+                    self._task_procs.pop(tid, None)
+                    removed += 1
+        return removed
+
+    @staticmethod
+    def _ensure_disk_headroom(target_dir: Path, required_bytes: int, label: str = "模型") -> None:
+        if required_bytes <= 0:
+            return
+        target_dir.mkdir(parents=True, exist_ok=True)
+        free_bytes = shutil.disk_usage(target_dir).free
+        safety_margin = 256 * 1024 * 1024  # keep at least 256MB breathing room
+        if required_bytes + safety_margin > free_bytes:
+            need_gb = required_bytes / (1024 ** 3)
+            free_gb = free_bytes / (1024 ** 3)
+            raise RuntimeError(
+                f"目标存储空间不足：{label}预计需要 {need_gb:.2f} GB，当前目录 ({target_dir}) 仅剩 {free_gb:.2f} GB。"
+                "请切换存储位置（Colab 临时盘 / Google Drive）或前往「空间清理」释放缓存。"
+            )
 
     # ---------- Logging & Directories ----------
     def log(self, text: str, level: str = "info") -> None:
@@ -115,9 +183,6 @@ class QwenDeploymentManager:
 
     def _hf_registry_path(self) -> Path:
         return self.get_qwen_root_dir() / "registered_hf_models.json"
-
-    def _llamacpp_registry_path(self) -> Path:
-        return self.get_qwen_root_dir() / "registered_llamacpp_models.json"
 
     def get_gguf_bundles_dir(self) -> Path:
         d = self.get_qwen_root_dir() / "gguf_bundles"
@@ -444,6 +509,7 @@ class QwenDeploymentManager:
             errors="replace",
             bufsize=1,
             env=env,
+            start_new_session=(os.name != "nt"),
         )
         with self._lock:
             self._ollama_proc = proc
@@ -596,34 +662,46 @@ class QwenDeploymentManager:
             encoding="utf-8",
         )
 
+    @staticmethod
+    def _read_bundles(root: Path) -> List[Dict[str, Any]]:
+        reg = root / "registered_llamacpp_models.json"
+        if not reg.exists():
+            return []
+        data = json.loads(reg.read_text(encoding="utf-8"))
+        if not isinstance(data, list) or not all(
+            isinstance(x, dict) and isinstance(x.get("name"), str) and x["name"]
+            and isinstance(x.get("bundle_dir", ""), str) and isinstance(x.get("entry_shard_path", ""), str)
+            for x in data
+        ):
+            raise ValueError(f"GGUF 模型清单格式异常，已停止写入: {reg}")
+        return data
+
     def _load_registered_llamacpp_models(self) -> List[Dict[str, Any]]:
         merged: List[Dict[str, Any]] = []
         seen = set()
         for root in self._all_qwen_roots():
-            reg = root / "registered_llamacpp_models.json"
-            if not reg.exists():
-                continue
             try:
-                data = json.loads(reg.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    for item in data:
-                        name = item.get("name")
-                        if name and name not in seen and Path(item.get("entry_shard_path", "")).exists():
-                            merged.append(item)
-                            seen.add(name)
-            except Exception:
-                pass
+                data = self._read_bundles(root)
+            except (OSError, ValueError):
+                continue
+            known = {Path(x["bundle_dir"]) for x in data if x.get("bundle_dir")}
+            for item in data:
+                name = item["name"]
+                if name not in seen and Path(item.get("entry_shard_path") or "").is_file():
+                    merged.append(item)
+                    seen.add(name)
 
             # Also auto-discover any gguf_bundles/<alias>/*.gguf folders saved on Google Drive even if registry JSON was reset!
             bundles_dir = root / "gguf_bundles"
             if bundles_dir.exists():
                 for bfolder in sorted(bundles_dir.iterdir()):
-                    if not bfolder.is_dir():
+                    if bfolder in known or bfolder.is_symlink() or not bfolder.is_dir():
                         continue
                     auto_name = f"gguf:{bfolder.name}"
                     if auto_name in seen:
                         continue
-                    ggufs = sorted(bfolder.glob("*.gguf"))
+                    ggufs = sorted(g for g in bfolder.glob("*.gguf") if g.is_file() and not g.is_symlink()
+                                   and not Path(str(g) + ".aria2").exists())
                     if not ggufs:
                         continue
                     mmproj_candidates = [str(g) for g in ggufs if "mmproj" in g.name.lower()]
@@ -656,11 +734,27 @@ class QwenDeploymentManager:
                     seen.add(auto_name)
         return merged
 
-    def _save_registered_llamacpp_models(self, items: List[Dict[str, Any]]) -> None:
-        self._llamacpp_registry_path().write_text(
-            json.dumps(items, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+    @staticmethod
+    def _save_bundles(root: Path, items: List[Dict[str, Any]]) -> None:
+        temp = root / f".gguf-{uuid.uuid4().hex}.tmp"
+        temp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(root / "registered_llamacpp_models.json")
+
+    @staticmethod
+    def _bundle_id(name: str) -> str:
+        # Stable across retries, independent of user input as a filesystem path.
+        return "bundle-" + uuid.uuid5(uuid.NAMESPACE_URL, name).hex
+
+    @staticmethod
+    def _check_bundle(root: Path, folder: Path, name: str) -> None:
+        parent = root / "gguf_bundles"
+        alias = name.removeprefix("gguf:")
+        # Old versions used the alias itself as the directory name.
+        if (not alias.strip(". ") or folder.name not in (alias, QwenDeploymentManager._bundle_id(name))
+                or folder.parent != parent or parent.is_symlink() or folder.is_symlink()
+                or folder.resolve() != root.resolve() / "gguf_bundles" / folder.name
+                or folder.resolve().parent != parent.resolve()):
+            raise ValueError("模型目录不安全或不属于当前存储，已取消操作。请检查存储位置及旧版 GGUF 登记。")
 
     def list_models(self) -> Dict[str, Any]:
         ollama_ready = self.is_ollama_ready()
@@ -789,16 +883,16 @@ class QwenDeploymentManager:
         task = {
             "id": task_id,
             "title": f"拉取模型 {clean_tag}",
-            "status": "running",  # running | completed | error
+            "status": "running",  # running | completed | error | cancelled
             "progress": 0.0,
             "detail": "正在连接推理引擎...",
             "created_at": time.time(),
         }
-        with self._lock:
-            self._tasks[task_id] = task
+        self._register_task(task)
 
         def _worker() -> None:
             try:
+                self._raise_if_cancelled(task)
                 if not self.is_ollama_ready():
                     binary = self.find_ollama_binary()
                     if not binary:
@@ -814,7 +908,9 @@ class QwenDeploymentManager:
                     ) as resp:
                         if resp.status_code != 200:
                             raise RuntimeError(f"Ollama pull 失败 (HTTP {resp.status_code}): {resp.read().decode('utf-8', 'replace')}")
+                        checked_space = False
                         for line in resp.iter_lines():
+                            self._raise_if_cancelled(task)
                             if not line:
                                 continue
                             data = json.loads(line)
@@ -823,6 +919,9 @@ class QwenDeploymentManager:
                             status_txt = data.get("status", "")
                             total = float(data.get("total") or 0)
                             comp = float(data.get("completed") or 0)
+                            if total > 0 and not checked_space:
+                                self._ensure_disk_headroom(self.get_ollama_models_dir(), int(total - comp), label=clean_tag)
+                                checked_space = True
                             if total > 0:
                                 task["progress"] = round(comp / total * 100.0, 1)
                                 task["detail"] = f"{status_txt} ({comp / (1024**3):.2f} / {total / (1024**3):.2f} GB)"
@@ -833,6 +932,10 @@ class QwenDeploymentManager:
                 task["status"] = "completed"
                 task["detail"] = "拉取完成，可开始对话"
                 self.log(f"模型 {clean_tag} 拉取就绪！")
+            except _QwenTaskCancelled:
+                task["status"] = "cancelled"
+                task["detail"] = "已取消模型拉取任务"
+                self.log(f"已手动取消拉取模型: {clean_tag}", level="warn")
             except Exception as exc:
                 task["status"] = "error"
                 task["detail"] = str(exc)
@@ -854,12 +957,6 @@ class QwenDeploymentManager:
             self.log(f"检测到已有本地/云盘路径 ({label}): {as_path}")
             return as_path.resolve()
 
-        cfg = settings_manager.get_all()
-        hf_token = (cfg.get("hf_token") or "").strip()
-        headers: Dict[str, str] = {"User-Agent": "Colab-ComfyUI-Hub/1.0"}
-        if hf_token:
-            headers["Authorization"] = f"Bearer {hf_token}"
-
         hf_repos_root = self.get_hf_repos_dir()
         aria2_bin = shutil.which("aria2c")
 
@@ -871,7 +968,7 @@ class QwenDeploymentManager:
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest_file = dest_dir / fname
             task["detail"] = f"正在下载单文件 {fname} ..."
-            self._fetch_single_file(file_url, headers, dest_file, aria2_bin)
+            self._fetch_single_file(file_url, dest_file, aria2_bin, task=task)
             return dest_file
 
         # Case B: HuggingFace Repo ID ('owner/repo') or Repo URL ('https://huggingface.co/owner/repo')
@@ -899,7 +996,7 @@ class QwenDeploymentManager:
         tree_url = f"{host}/api/models/{owner}/{repo}/tree/{branch}?recursive=true"
         self.log(f"正在读取 HuggingFace 仓库文件清单: {owner}/{repo} ({branch})...")
         with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-            resp = client.get(tree_url, headers=headers)
+            resp = client.get(tree_url, headers=download_headers(tree_url))
             if resp.status_code in (401, 403):
                 raise RuntimeError(
                     f"访问私有/受限仓库 {owner}/{repo} 被拒绝 (HTTP {resp.status_code})！请先在「模型下载中心 -> 配置鉴权 Token」填入你的 HuggingFace Token。"
@@ -918,8 +1015,18 @@ class QwenDeploymentManager:
         if not entries:
             raise RuntimeError(f"仓库 {owner}/{repo} 中未找到模型文件")
 
+        remaining_bytes = 0
+        for item in entries:
+            rpath = str(item.get("path", "")).lstrip("/")
+            df = (dest_repo_dir / rpath).resolve()
+            fsize = int(item.get("size") or (item.get("lfs") or {}).get("size") or 0)
+            if not df.exists() or Path(str(df) + ".aria2").exists():
+                remaining_bytes += fsize
+        self._ensure_disk_headroom(dest_repo_dir, remaining_bytes, label=f"{owner}/{repo}")
+
         total_files = len(entries)
         for idx, item in enumerate(entries, start=1):
+            self._raise_if_cancelled(task)
             rpath = str(item["path"]).lstrip("/")
             f_url = f"{host}/{owner}/{repo}/resolve/{branch}/{urllib.parse.quote(rpath)}"
             dest_file = (dest_repo_dir / rpath).resolve()
@@ -928,20 +1035,22 @@ class QwenDeploymentManager:
             dest_file.parent.mkdir(parents=True, exist_ok=True)
             task["progress"] = round((idx - 1) / total_files * 85.0, 1)
             task["detail"] = f"下载 {label} ({idx}/{total_files}): {rpath}"
-            self._fetch_single_file(f_url, headers, dest_file, aria2_bin)
+            self._fetch_single_file(f_url, dest_file, aria2_bin, task=task)
 
         return dest_repo_dir
 
     def _fetch_single_file(
         self,
         url: str,
-        headers: Dict[str, str],
         dest_file: Path,
         aria2_bin: Optional[str],
         task: Optional[Dict[str, Any]] = None,
         step_prefix: str = "",
     ) -> None:
-        if aria2_bin:
+        self._raise_if_cancelled(task)
+        headers = download_headers(url)
+        tid = task["id"] if task and task.get("id") else None
+        if aria2_bin and safe_for_aria2(headers):
             cmd = [
                 aria2_bin,
                 "--console-log-level=warn",
@@ -973,33 +1082,66 @@ class QwenDeploymentManager:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                start_new_session=(os.name != "nt"),
             )
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                m = ARIA2_PROGRESS_RE.search(line)
-                if m and task is not None:
-                    dl_done, dl_total, pct, spd, eta = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5) or "--"
-                    task["detail"] = f"{step_prefix}{dest_file.name}: {dl_done}/{dl_total} ({pct}%) · {spd}/s · ETA {eta}"
-            rc = proc.wait()
+            if tid:
+                with self._lock:
+                    self._task_procs[tid] = proc
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    if self._is_task_cancelled(task):
+                        proc.terminate()
+                        break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    m = ARIA2_PROGRESS_RE.search(line)
+                    if m and task is not None:
+                        dl_done, dl_total, pct, spd, eta = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5) or "--"
+                        task["detail"] = f"{step_prefix}{dest_file.name}: {dl_done}/{dl_total} ({pct}%) · {spd}/s · ETA {eta}"
+                rc = proc.wait()
+            finally:
+                if tid:
+                    with self._lock:
+                        self._task_procs.pop(tid, None)
+            if self._is_task_cancelled(task):
+                aria2_ctrl = Path(str(dest_file) + ".aria2")
+                if aria2_ctrl.exists():
+                    aria2_ctrl.unlink(missing_ok=True)
+                    dest_file.unlink(missing_ok=True)
+                raise _QwenTaskCancelled("任务已手动取消")
             if rc == 0 and dest_file.exists():
                 return
 
-        with httpx.Client(follow_redirects=True, timeout=120.0) as client:
-            with client.stream("GET", url, headers=headers) as resp:
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"下载文件 {dest_file.name} 失败 (HTTP {resp.status_code})")
-                total = int(resp.headers.get("content-length") or 0)
-                done = 0
-                with dest_file.open("wb") as fp:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 512):
-                        fp.write(chunk)
-                        done += len(chunk)
-                        if task is not None and total > 0:
-                            pct = int(done / total * 100)
-                            task["detail"] = f"{step_prefix}{dest_file.name}: {done / (1024**3):.2f}/{total / (1024**3):.2f}GB ({pct}%)"
+        part_file = dest_file.with_name(dest_file.name + ".part")
+        if part_file.is_symlink():
+            raise ValueError("不允许写入软链接临时文件")
+        headers["Accept-Encoding"] = "identity"
+        try:
+            with httpx.Client(follow_redirects=True, timeout=120.0) as client:
+                with client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"下载文件 {dest_file.name} 失败 (HTTP {resp.status_code})")
+                    total = int(resp.headers.get("content-length") or 0)
+                    if total > 0:
+                        self._ensure_disk_headroom(dest_file.parent, total, label=dest_file.name)
+                    done = 0
+                    with part_file.open("wb") as fp:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 512):
+                            self._raise_if_cancelled(task)
+                            fp.write(chunk)
+                            done += len(chunk)
+                            if task is not None and total > 0:
+                                pct = int(done / total * 100)
+                                task["detail"] = f"{step_prefix}{dest_file.name}: {done / (1024**3):.2f}/{total / (1024**3):.2f}GB ({pct}%)"
+        except _QwenTaskCancelled:
+            part_file.unlink(missing_ok=True)
+            raise
+
+        if (total and done != total) or (not done and dest_file.suffix.lower() == ".gguf"):
+            raise RuntimeError(f"下载文件长度异常: {dest_file.name}")
+        part_file.replace(dest_file)
 
     @staticmethod
     def expand_split_gguf_urls(raw_urls: List[str], auto_complete: bool = True) -> List[str]:
@@ -1064,8 +1206,17 @@ class QwenDeploymentManager:
         first_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(expanded_shards[0]).path.split("/")[-1])).name
         base_infer = re.sub(r"-0*\d+-of-0*\d+\.gguf$", "", first_name, flags=re.IGNORECASE).replace(".gguf", "")
         raw_alias = (alias or "").strip() or base_infer or f"qwen-gguf-{int(time.time())}"
-        clean_alias = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_alias).strip("-").lower()
+        clean_alias = re.sub(r"[^\w.-]+", "-", raw_alias).strip("-").lower()
+        if not clean_alias.strip("."):
+            raise ValueError("模型别名需包含文字、数字或下划线")
         gguf_model_id = f"gguf:{clean_alias}"
+        root = self.get_qwen_root_dir()
+        bundle_dir = root / "gguf_bundles" / self._bundle_id(gguf_model_id)
+        # Reuse a valid legacy deployment rather than downloading a second copy.
+        previous = next((x for x in self._read_bundles(root) if x["name"] == gguf_model_id), None)
+        if previous and previous.get("bundle_dir"):
+            bundle_dir = Path(previous["bundle_dir"])
+        self._check_bundle(root, bundle_dir, gguf_model_id)
 
         task_id = uuid.uuid4().hex[:8]
         total_items = len(expanded_shards) + len(clean_loras) + (1 if clean_mmproj else 0)
@@ -1074,27 +1225,49 @@ class QwenDeploymentManager:
             "title": f"部署多模块分片模型 {gguf_model_id} (共 {total_items} 个组件 · {ctx_size // 1024}K 上下文)",
             "status": "running",
             "progress": 2.0,
-            "detail": "正在检查 CUDA llama-server 引擎与准备下载队列...",
+            "detail": "正在检查磁盘空间、CUDA llama-server 引擎与下载队列...",
             "created_at": time.time(),
         }
-        with self._lock:
-            self._tasks[task_id] = task
+        self._register_task(task)
 
         def _worker() -> None:
             try:
+                self._raise_if_cancelled(task)
+                self._check_bundle(root, bundle_dir, gguf_model_id)
+                bundle_dir.mkdir(parents=True, exist_ok=True)
+
+                # Pre-check combined remote shard Content-Length before downloading 60GB+ weights
+                remote_urls = [
+                    u
+                    for u in [*expanded_shards, *clean_loras, *([clean_mmproj] if clean_mmproj else [])]
+                    if u.startswith(("http://", "https://"))
+                ]
+                if remote_urls:
+                    needed_total = 0
+                    with httpx.Client(follow_redirects=True, timeout=8.0) as probe_client:
+                        for r_url in remote_urls:
+                            self._raise_if_cancelled(task)
+                            fn = Path(urllib.parse.unquote(urllib.parse.urlsplit(r_url).path.split("/")[-1])).name
+                            if not fn.lower().endswith(".gguf"):
+                                fn = f"{fn}.gguf"
+                            cand = bundle_dir / fn
+                            if cand.exists() and cand.stat().st_size > 1024 * 1024 and not Path(str(cand) + ".aria2").exists():
+                                continue
+                            try:
+                                hr = probe_client.head(r_url, headers=download_headers(r_url))
+                                clen = int(hr.headers.get("content-length") or 0)
+                                if clen > 0:
+                                    needed_total += clen
+                            except Exception:
+                                pass
+                    if needed_total > 0:
+                        self._ensure_disk_headroom(bundle_dir, needed_total, label=gguf_model_id)
+
                 # Step 1: Ensure CUDA llama-server binary exists (auto-builds & caches to Google Drive on Colab Linux)
                 if os.name != "nt" and not self.find_llama_server_binary():
                     task["detail"] = "首次运行：正在极速编译并缓存 GPU CUDA 版 llama-server..."
                     self.ensure_llama_server_installed(force_rebuild=False)
 
-                bundle_dir = self.get_gguf_bundles_dir() / clean_alias
-                bundle_dir.mkdir(parents=True, exist_ok=True)
-
-                cfg = settings_manager.get_all()
-                hf_token = (cfg.get("hf_token") or "").strip()
-                headers: Dict[str, str] = {"User-Agent": "Colab-ComfyUI-Hub/1.0"}
-                if hf_token:
-                    headers["Authorization"] = f"Bearer {hf_token}"
                 aria2_bin = shutil.which("aria2c")
 
                 def _resolve_item(src: str, step_idx: int, role_label: str) -> Path:
@@ -1106,12 +1279,14 @@ class QwenDeploymentManager:
                     if not fname.lower().endswith(".gguf"):
                         fname = f"{fname}.gguf"
                     dest = bundle_dir / fname
+                    if dest.is_symlink() or dest.resolve().parent != bundle_dir.resolve():
+                        raise ValueError("模型文件路径不安全，已取消下载")
                     if dest.exists() and dest.stat().st_size > 1024 * 1024 and not Path(str(dest) + ".aria2").exists():
                         self.log(f"检测到已完整下载的 {role_label}，跳过重复拉取: {dest.name}")
                         return dest.resolve()
                     prefix = f"[{step_idx}/{total_items} {role_label}] "
                     self.log(f"开始极速拉取 {role_label} ({step_idx}/{total_items}): {fname}")
-                    self._fetch_single_file(src, headers, dest, aria2_bin, task=task, step_prefix=prefix)
+                    self._fetch_single_file(src, dest, aria2_bin, task=task, step_prefix=prefix)
                     return dest.resolve()
 
                 step_counter = 0
@@ -1146,26 +1321,24 @@ class QwenDeploymentManager:
                 all_files = [*shard_paths, *lora_paths, *([mmproj_path] if mmproj_path else [])]
                 total_bytes = sum(Path(fp).stat().st_size for fp in all_files if Path(fp).exists())
 
-                existing = [x for x in self._load_registered_llamacpp_models() if x.get("name") != gguf_model_id]
-                existing.insert(
-                    0,
-                    {
-                        "name": gguf_model_id,
-                        "bundle_dir": str(bundle_dir),
-                        "entry_shard_path": entry_shard,
-                        "shard_paths": shard_paths,
-                        "lora_paths": lora_paths,
-                        "mmproj_path": mmproj_path,
-                        "ctx_size": max(2048, int(ctx_size or 131072)),
-                        "n_gpu_layers": int(n_gpu_layers),
-                        "flash_attn": bool(flash_attn),
-                        "kv_cache_type": kv_cache_type or "q8_0",
-                        "extra_args": (extra_args or "").strip(),
-                        "size_gb": round(total_bytes / (1024 ** 3), 2),
-                        "registered_at": time.time(),
-                    },
-                )
-                self._save_registered_llamacpp_models(existing)
+                entry = {
+                    "name": gguf_model_id,
+                    "bundle_dir": str(bundle_dir),
+                    "entry_shard_path": entry_shard,
+                    "shard_paths": shard_paths,
+                    "lora_paths": lora_paths,
+                    "mmproj_path": mmproj_path,
+                    "ctx_size": max(2048, int(ctx_size or 131072)),
+                    "n_gpu_layers": int(n_gpu_layers),
+                    "flash_attn": bool(flash_attn),
+                    "kv_cache_type": kv_cache_type or "q8_0",
+                    "extra_args": (extra_args or "").strip(),
+                    "size_gb": round(total_bytes / (1024 ** 3), 2),
+                    "registered_at": time.time(),
+                }
+                with self._lock:
+                    existing = [x for x in self._read_bundles(root) if x["name"] != gguf_model_id]
+                    self._save_bundles(root, [entry, *existing])
 
                 task["progress"] = 100.0
                 task["status"] = "completed"
@@ -1175,6 +1348,10 @@ class QwenDeploymentManager:
                     f"{' + 视觉mmproj' if mmproj_path else ''} · {ctx_size // 1024}K 上下文)！切到对话页即可零拷贝启动推理。"
                 )
                 self.log(f"多模块 GGUF 模型 {gguf_model_id} 已全部落盘就绪（原地零拷贝，无双倍空间占用）！")
+            except _QwenTaskCancelled:
+                task["status"] = "cancelled"
+                task["detail"] = "已取消多模块分片下载并清理未完成临时文件"
+                self.log(f"已手动取消部署多模块 GGUF: {gguf_model_id}", level="warn")
             except Exception as exc:
                 task["status"] = "error"
                 task["detail"] = str(exc)
@@ -1208,11 +1385,11 @@ class QwenDeploymentManager:
             "detail": "正在解析并准备拉取权重...",
             "created_at": time.time(),
         }
-        with self._lock:
-            self._tasks[task_id] = task
+        self._register_task(task)
 
         def _worker() -> None:
             try:
+                self._raise_if_cancelled(task)
                 model_local_path = self._download_hf_source(raw_src, task, label="主模型")
                 adapter_local_path: Optional[Path] = None
                 if adapter_repo_or_path and adapter_repo_or_path.strip():
@@ -1308,6 +1485,10 @@ class QwenDeploymentManager:
                 task["status"] = "completed"
                 task["detail"] = f"模型 {clean_alias} 导入完成！"
                 self.log(f"自定义 HuggingFace 模型 {clean_alias} 已成功导入 Ollama！")
+            except _QwenTaskCancelled:
+                task["status"] = "cancelled"
+                task["detail"] = "已取消自定义模型导入任务"
+                self.log(f"已手动取消导入自定义模型: {clean_alias}", level="warn")
             except Exception as exc:
                 task["status"] = "error"
                 task["detail"] = str(exc)
@@ -1349,19 +1530,50 @@ class QwenDeploymentManager:
         )
         self._save_registered_hf_models(existing)
 
+    @staticmethod
+    def _bundle_files(entry: Dict[str, Any]) -> set[Path]:
+        paths = [entry.get("entry_shard_path"), entry.get("mmproj_path"),
+                 *entry.get("shard_paths", []), *entry.get("lora_paths", [])]
+        return {Path(p).resolve() for p in paths if p}
+
+    def _delete_bundle(self, name: str) -> bool:
+        target = next((x for x in self._load_registered_llamacpp_models() if x["name"] == name), None)
+        if target is None:
+            return False
+        root = self.get_qwen_root_dir()
+        folder = Path(target.get("bundle_dir") or "")
+        self._check_bundle(root, folder, name)
+        owned = self._bundle_files(target)
+        items = self._read_bundles(root)
+        if target not in items:
+            raise ValueError("该模型由目录扫描发现，缺少本地管理记录，已保留全部文件")
+        for other_root in self._all_qwen_roots():
+            for other in self._read_bundles(other_root):
+                if other_root == root and other == target:
+                    continue
+                shared_folder = other.get("bundle_dir") and Path(other["bundle_dir"]).resolve() == folder.resolve()
+                if shared_folder or any(p.is_relative_to(folder.resolve()) for p in self._bundle_files(other)):
+                    raise ValueError("该目录仍被其他模型使用，已取消删除")
+
+        # Only remove listed, directly owned files. Never recursively delete a
+        # directory from a registry, or unlink an external zero-copy source.
+        files = list(folder.iterdir()) if folder.exists() else []
+        if any(p.is_symlink() or not p.is_file() or p.suffix.lower() != ".gguf"
+               or p.resolve() not in owned for p in files):
+            raise ValueError("目录含未登记的文件或链接，已取消删除")
+        if self._active_llama_model == name:
+            self.unload_vram()
+        for path in files:
+            path.unlink()
+        if folder.exists():
+            folder.rmdir()
+        self._save_bundles(root, [x for x in items if x != target])
+        return True
+
     def delete_model(self, name: str) -> bool:
         if name.startswith("gguf:"):
-            if self._active_llama_model == name:
-                self.unload_vram()
-            items = self._load_registered_llamacpp_models()
-            target_item = next((x for x in items if x.get("name") == name), None)
-            filtered = [x for x in items if x.get("name") != name]
-            self._save_registered_llamacpp_models(filtered)
-            if target_item and target_item.get("bundle_dir"):
-                bdir = Path(target_item["bundle_dir"]).resolve()
-                if bdir.exists() and str(bdir).startswith(str(self.get_gguf_bundles_dir().resolve())):
-                    shutil.rmtree(bdir, ignore_errors=True)
-            return len(filtered) != len(items)
+            with self._lock:
+                return self._delete_bundle(name)
 
         if name.startswith("hf:"):
             items = self._load_registered_hf_models()
@@ -1439,6 +1651,7 @@ class QwenDeploymentManager:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=(os.name != "nt"),
         )
         with self._lock:
             self._llama_proc = proc
@@ -1492,6 +1705,7 @@ class QwenDeploymentManager:
                         text=True,
                         encoding="utf-8",
                         errors="replace",
+                        start_new_session=(os.name != "nt"),
                     )
             for _ in range(30):
                 if self.is_hf_worker_ready():

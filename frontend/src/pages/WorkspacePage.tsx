@@ -30,18 +30,18 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
     window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
 
   const targetUrl =
-    tunnels?.comfy?.public_url ||
     tunnels?.comfy?.colab_proxy_url ||
-    (isLocalBrowser ? tunnels?.local_comfy_url : null);
+    (isLocalBrowser ? tunnels?.local_comfy_url : null) ||
+    tunnels?.comfy?.public_url;
 
-  const handleStartBoth = async () => {
+  const handleStart = async () => {
     setBusy(true);
     try {
       await apiFetch('/api/comfy/start', {
         method: 'POST',
-        body: JSON.stringify({ open_tunnel: !isLocalBrowser }),
+        body: JSON.stringify({}),
       });
-      notify('正在启动 ComfyUI 与专属隧道...');
+      notify('正在启动 ComfyUI...');
       onRefreshOverview();
     } catch (err: any) {
       notify(err.message, 'error');
@@ -88,14 +88,14 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
         <h2 className="text-lg font-semibold text-white">原生 ComfyUI 节点画布尚未运行</h2>
         <p className="text-xs text-zinc-400 leading-relaxed">
           {comfy?.installed
-            ? '点击下方按钮立即拉起 ComfyUI 服务及专属 Cloudflare 独立穿透隧道，随后即可在此页面无缝内嵌使用完整节点图。'
+            ? '启动后优先使用 Colab 官方代理或本地连接。公网访问可在控制台单独开启。'
             : '当前实例尚未安装 ComfyUI，请先前往「控制台」执行一键部署。'}
         </p>
         {comfy?.installed && (
           <button
             type="button"
             disabled={busy || comfy.status === 'starting'}
-            onClick={handleStartBoth}
+            onClick={handleStart}
             className="studio-btn-primary"
           >
             <Play className="w-4 h-4" />
@@ -114,7 +114,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
         </div>
         <h2 className="text-lg font-semibold text-white">需要开启 ComfyUI 专属 Cloudflare 隧道</h2>
         <p className="text-xs text-zinc-400 leading-relaxed">
-          你当前正通过公网 HTTPS 访问管理台，为保证第三方节点资源路径与 WebSocket 100% 正常，请开启 ComfyUI 独立 HTTPS 隧道。
+          当前没有可用的直连地址。开启公网隧道后，访问者需要在画布页面单独输入管理台 PIN。
         </p>
         <button
           type="button"
@@ -145,7 +145,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
         <div className="flex items-center gap-2">
           <span className="hidden lg:inline-flex items-center gap-1 text-[11px] text-zinc-500 mr-2">
             <AlertCircle className="w-3.5 h-3.5" />
-            若刚开启新隧道出现连接提示，点右侧「刷新画布」即可
+            嵌入登录受限时，可在新标签页打开
           </span>
           <button
             type="button"

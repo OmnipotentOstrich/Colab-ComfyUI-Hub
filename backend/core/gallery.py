@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import tempfile
 import urllib.parse
 import zipfile
 from pathlib import Path
@@ -154,7 +156,8 @@ class GalleryManager:
                 pass
         return deleted
 
-    def build_zip_bytes(self, rel_paths: Optional[List[str]] = None) -> io.BytesIO:
+    def build_zip_tempfile(self, rel_paths: Optional[List[str]] = None) -> Path:
+        """Write ZIP archive directly to a temporary disk file instead of buffering gigabytes in RAM."""
         root = storage_manager.get_output_dir().resolve()
         files_to_pack: List[Path] = []
         if rel_paths:
@@ -170,13 +173,25 @@ class GalleryManager:
                 if fp.is_file() and fp.suffix.lower() in ALL_MEDIA_EXTS:
                     files_to_pack.append(fp)
 
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fp in files_to_pack:
-                arcname = str(fp.relative_to(root)).replace("\\", "/")
-                zf.write(fp, arcname=arcname)
-        buf.seek(0)
-        return buf
+        fd, tmp_name = tempfile.mkstemp(prefix="comfy_outputs_", suffix=".zip")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for fp in files_to_pack:
+                    arcname = str(fp.relative_to(root)).replace("\\", "/")
+                    zf.write(fp, arcname=arcname)
+            return tmp_path
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def build_zip_bytes(self, rel_paths: Optional[List[str]] = None) -> io.BytesIO:
+        tmp_path = self.build_zip_tempfile(rel_paths)
+        try:
+            return io.BytesIO(tmp_path.read_bytes())
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 gallery_manager = GalleryManager()

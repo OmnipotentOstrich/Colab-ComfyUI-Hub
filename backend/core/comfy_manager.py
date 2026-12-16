@@ -1,14 +1,17 @@
 import collections
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
+import httpx
+
+from backend.core.auth import auth_manager
 from backend.core.config import COMFY_DIR, COMFY_HOST, COMFY_PORT, settings_manager
 from backend.core.hardware import recommend_comfy_flags
 from backend.core.storage import storage_manager
@@ -95,11 +98,16 @@ class ComfyProcessManager:
         return None
 
     def is_port_ready(self) -> bool:
+        try:
+            with socket.create_connection((COMFY_HOST, COMFY_PORT), timeout=0.15):
+                pass
+        except OSError:
+            return False
         url = f"http://{COMFY_HOST}:{COMFY_PORT}/system_stats"
         try:
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                return resp.status == 200
+            with httpx.Client(timeout=1.2, trust_env=False) as client:
+                resp = client.get(url)
+                return resp.status_code == 200
         except Exception:
             return False
 
@@ -113,7 +121,6 @@ class ComfyProcessManager:
             COMFY_HOST,
             "--port",
             str(COMFY_PORT),
-            "--enable-cors-header",
         ]
 
         # Hybrid Storage output directory & zero-copy extra_model_paths.yaml
@@ -284,6 +291,11 @@ class ComfyProcessManager:
         with self._lock:
             if not self.is_installed:
                 raise RuntimeError("尚未检测到 ComfyUI 主程序，请先执行「一键部署 ComfyUI」")
+            should_tunnel = open_tunnel if open_tunnel is not None else (
+                auth_manager.auth_enabled and settings_manager.get_all().get("auto_start_comfy_tunnel") is True
+            )
+            if should_tunnel:
+                tunnel_manager.require_comfy_gateway()
             if self._process is not None and self._process.poll() is None:
                 return self.get_status()
 
@@ -305,8 +317,11 @@ class ComfyProcessManager:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     bufsize=1,
                     env=env,
+                    start_new_session=(os.name != "nt"),
                 )
                 self._process = proc
             except Exception as exc:
@@ -315,16 +330,10 @@ class ComfyProcessManager:
                 self.append_log(f"ComfyUI 启动失败: {exc}", source="system", level="error")
                 return self.get_status()
 
-            should_tunnel = (
-                open_tunnel
-                if open_tunnel is not None
-                else bool(settings_manager.get_all().get("auto_start_tunnel", False))
-            )
-            if should_tunnel:
-                tunnel_manager.start_tunnel("comfy")
-
             threading.Thread(target=self._stream_process_output, args=(proc,), daemon=True).start()
             threading.Thread(target=self._poll_readiness, args=(proc,), daemon=True).start()
+            if should_tunnel:
+                tunnel_manager.start_tunnel("comfy")
             return self.get_status()
 
     def _stream_process_output(self, proc: subprocess.Popen) -> None:
@@ -358,7 +367,7 @@ class ComfyProcessManager:
                 return
             time.sleep(1.0)
 
-    def stop(self, stop_comfy_tunnel: bool = False) -> Dict[str, Any]:
+    def stop(self, stop_comfy_tunnel: bool = True) -> Dict[str, Any]:
         with self._lock:
             proc = self._process
             self._status = "stopped"

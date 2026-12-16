@@ -1,4 +1,9 @@
 import asyncio
+import os
+import signal
+import subprocess
+import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -16,18 +21,19 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from backend.core.auth import COOKIE_NAME, TOKEN_TTL_SECONDS, auth_manager
 from backend.core.comfy_manager import comfy_manager
-from backend.core.config import COMFY_HOST, COMFY_PORT, settings_manager
+from backend.core.config import COMFY_HOST, COMFY_PORT, PROJECT_ROOT, RUNTIME_STATE_DIR, settings_manager
 from backend.core.downloader import download_manager
 from backend.core.gallery import gallery_manager
-from backend.core.hardware import get_system_telemetry
+from backend.core.hardware import get_cached_telemetry
 from backend.core.nodes_manager import nodes_manager
 from backend.core.qwen_manager import qwen_manager
-from backend.core.storage import MODEL_SUBDIRS, storage_manager
+from backend.core.storage import storage_manager
 from backend.core.tunnel import tunnel_manager
 from backend.core.workflow_engine import studio_engine
 
@@ -55,6 +61,7 @@ class SettingsUpdateRequest(BaseModel):
     enable_gdrive_output: Optional[bool] = None
     enable_gdrive_nodes: Optional[bool] = None
     auto_start_tunnel: Optional[bool] = None
+    auto_start_comfy_tunnel: Optional[bool] = None
     default_download_target: Optional[str] = None
 
 
@@ -152,10 +159,9 @@ def auth_status(request: Request) -> Dict[str, Any]:
 
 
 @public_router.post("/auth/login")
-def auth_login(body: LoginRequest, response: Response) -> Dict[str, Any]:
-    if not auth_manager.verify_pin(body.pin):
-        raise HTTPException(status_code=401, detail="访问口令 (PIN) 错误，请核对 Colab 输出面板中的口令")
-    token = auth_manager.issue_token()
+def auth_login(body: LoginRequest, request: Request, response: Response) -> Dict[str, Any]:
+    client_ip = request.client.host if request.client else "local"
+    token = auth_manager.login(body.pin, scope="hub", client_ip=client_ip)
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
@@ -176,7 +182,7 @@ def auth_logout(response: Response) -> Dict[str, Any]:
 @api_router.get("/overview")
 def system_overview() -> Dict[str, Any]:
     return {
-        "telemetry": get_system_telemetry(),
+        "telemetry": get_cached_telemetry(),
         "comfy": comfy_manager.get_status(),
         "qwen": qwen_manager.get_status(),
         "tunnels": tunnel_manager.get_status(),
@@ -196,6 +202,8 @@ def get_settings() -> Dict[str, Any]:
 
 @api_router.put("/settings")
 def update_settings(body: SettingsUpdateRequest) -> Dict[str, Any]:
+    if body.auto_start_comfy_tunnel and not auth_manager.auth_enabled:
+        raise HTTPException(400, "请先启用访问口令，再设置画布公网访问")
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
     updated = settings_manager.update(patch)
     storage_manager.write_extra_model_paths_yaml()
@@ -205,11 +213,107 @@ def update_settings(body: SettingsUpdateRequest) -> Dict[str, Any]:
 @api_router.post("/auth/pin")
 def change_pin(body: ChangePinRequest, response: Response) -> Dict[str, Any]:
     auth_manager.set_pin(body.new_pin)
+    if not auth_manager.auth_enabled:
+        tunnel_manager.stop_tunnel("comfy")
+        settings_manager.update({"auto_start_comfy_tunnel": False})
+        response.delete_cookie(COOKIE_NAME)
     tunnel_manager._persist_status()
     token = auth_manager.issue_token() if auth_manager.auth_enabled else ""
     if token:
         response.set_cookie(COOKIE_NAME, token, max_age=TOKEN_TTL_SECONDS, httponly=True, samesite="lax")
     return {"ok": True, "auth_enabled": auth_manager.auth_enabled, "token": token}
+
+
+@api_router.post("/system/self-update")
+def self_update_from_github() -> Dict[str, Any]:
+    git_dir = PROJECT_ROOT / ".git"
+    if not git_dir.exists():
+        raise HTTPException(status_code=400, detail="当前管理台目录未绑定 Git 仓库，无法在线热拉取更新")
+
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(PROJECT_ROOT), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+
+    old_head = _git("rev-parse", "--short", "HEAD").stdout.strip() or "unknown"
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "main"
+    if branch == "HEAD":
+        branch = "main"
+
+    fetch_res = _git("fetch", "origin", branch)
+    if fetch_res.returncode != 0:
+        err_msg = (fetch_res.stderr or fetch_res.stdout or "git fetch 失败").strip()
+        raise HTTPException(status_code=400, detail=f"连接 GitHub 拉取更新失败: {err_msg}")
+
+    new_head = _git("rev-parse", "--short", "FETCH_HEAD").stdout.strip() or old_head
+    if old_head == new_head:
+        return {
+            "ok": True,
+            "updated": False,
+            "restarting": False,
+            "old_commit": old_head,
+            "new_commit": new_head,
+            "message": f"当前已是 GitHub 最新版本 ({new_head})",
+        }
+
+    diff_res = _git("diff", "--name-only", "HEAD", "FETCH_HEAD")
+    changed_files = [ln.strip().replace("\\", "/") for ln in diff_res.stdout.splitlines() if ln.strip()]
+
+    reset_res = _git("reset", "--hard", "FETCH_HEAD")
+    if reset_res.returncode != 0:
+        raise HTTPException(status_code=400, detail=f"应用代码更新失败: {reset_res.stderr.strip()}")
+
+    if "requirements.txt" in changed_files:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "-r", str(PROJECT_ROOT / "requirements.txt")],
+            timeout=90,
+            check=False,
+        )
+
+    backend_py_changed = any(
+        f.startswith("backend/") and not f.startswith("backend/static/") for f in changed_files
+    )
+    supervised = os.environ.get("HUB_SUPERVISED") == "1"
+
+    if backend_py_changed and supervised:
+        RUNTIME_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (RUNTIME_STATE_DIR / "hot_restart.flag").write_text(new_head, encoding="utf-8")
+
+        def _trigger_graceful_reload() -> None:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except Exception:
+                pass
+
+        threading.Timer(0.7, _trigger_graceful_reload).start()
+        return {
+            "ok": True,
+            "updated": True,
+            "restarting": True,
+            "old_commit": old_head,
+            "new_commit": new_head,
+            "message": f"已更新至 {new_head}，正在热重启管理台后端（ComfyUI 与 Qwen 模型保持运行不中断）...",
+        }
+
+    msg_suffix = (
+        "（检测到后端代码变更，非 Colab 守护模式下请手动重启 Python 进程使后端生效）"
+        if backend_py_changed
+        else "，页面即将自动刷新加载新界面！"
+    )
+    return {
+        "ok": True,
+        "updated": True,
+        "restarting": False,
+        "old_commit": old_head,
+        "new_commit": new_head,
+        "message": f"已拉取更新 ({old_head} -> {new_head}){msg_suffix}",
+    }
 
 
 # ---------- ComfyUI Process & Tunnel Control ----------
@@ -245,7 +349,7 @@ def deploy_comfy(body: DeployRequest) -> Dict[str, Any]:
 def start_comfy(body: ComfyStartRequest) -> Dict[str, Any]:
     try:
         return {"ok": True, "comfy": comfy_manager.start(open_tunnel=body.open_tunnel)}
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -258,7 +362,7 @@ def stop_comfy() -> Dict[str, Any]:
 def restart_comfy() -> Dict[str, Any]:
     try:
         return {"ok": True, "comfy": comfy_manager.restart()}
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -558,7 +662,7 @@ def proxy_comfy_view(
 
     view_url = f"http://{COMFY_HOST}:{COMFY_PORT}/view"
     try:
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
             r = client.get(view_url, params={"filename": filename, "subfolder": subfolder, "type": type})
             if r.status_code == 200:
                 return Response(content=r.content, media_type=r.headers.get("content-type", "image/png"))
@@ -596,11 +700,15 @@ def delete_gallery_items(body: GalleryBatchRequest) -> Dict[str, Any]:
 
 
 @api_router.post("/gallery/zip")
-def download_gallery_zip(body: GalleryBatchRequest) -> StreamingResponse:
-    buf = gallery_manager.build_zip_bytes(body.rel_paths or None)
+def download_gallery_zip(body: GalleryBatchRequest) -> FileResponse:
+    tmp_path = gallery_manager.build_zip_tempfile(body.rel_paths or None)
     ts = time.strftime("%Y%m%d_%H%M%S")
-    headers = {"Content-Disposition": f'attachment; filename="ComfyUI_Outputs_{ts}.zip"'}
-    return StreamingResponse(buf, media_type="application/zip", headers=headers)
+    return FileResponse(
+        path=tmp_path,
+        media_type="application/zip",
+        filename=f"ComfyUI_Outputs_{ts}.zip",
+        background=BackgroundTask(lambda: tmp_path.unlink(missing_ok=True)),
+    )
 
 
 @api_router.get("/storage/breakdown")
@@ -642,17 +750,20 @@ async def realtime_hub_ws(websocket: WebSocket) -> None:
     unsub_logs = comfy_manager.subscribe_logs(lambda entry: _push_threadsafe({"type": "log", "entry": entry}))
     unsub_studio = studio_engine.subscribe_events(lambda ev: _push_threadsafe(ev))
 
+    def _read_telemetry() -> Dict[str, Any]:
+        return {
+            "type": "tick",
+            "telemetry": get_cached_telemetry(),
+            "comfy": comfy_manager.get_status(),
+            "qwen": qwen_manager.get_status(),
+            "tunnels": tunnel_manager.get_status(),
+            "downloads": download_manager.list_tasks(),
+        }
+
     async def _periodic_telemetry() -> None:
         while True:
-            payload = {
-                "type": "tick",
-                "telemetry": get_system_telemetry(),
-                "comfy": comfy_manager.get_status(),
-                "qwen": qwen_manager.get_status(),
-                "tunnels": tunnel_manager.get_status(),
-                "downloads": download_manager.list_tasks(),
-            }
-            await out_queue.put(payload)
+            # GPU probes and Drive operations must not stall the canvas proxy.
+            await out_queue.put(await asyncio.to_thread(_read_telemetry))
             await asyncio.sleep(2.5)
 
     ticker_task = asyncio.create_task(_periodic_telemetry())
@@ -675,6 +786,10 @@ async def realtime_hub_ws(websocket: WebSocket) -> None:
                 break
             if get_task in done:
                 msg = get_task.result()
+                if not auth_manager.verify_websocket(websocket):
+                    # Reconnect with a fresh cookie after PIN rotation.
+                    await websocket.close(code=4403)
+                    break
                 await websocket.send_json(msg)
     except WebSocketDisconnect:
         pass

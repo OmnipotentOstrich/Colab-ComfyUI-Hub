@@ -1,8 +1,11 @@
 import base64
 import hmac
+import ipaddress
 import json
+import socket
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -50,6 +53,29 @@ class OpenAIChatRequest(BaseModel):
     max_tokens: Optional[int] = 2048
 
 
+def _is_safe_public_image_url(url: str) -> bool:
+    """Block SSRF against loopback, cloud metadata (169.254.169.254), and RFC1918 private IPs."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        host = parsed.hostname
+        for info in socket.getaddrinfo(host, None):
+            ip_str = info[4][0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_loopback
+                or ip_obj.is_private
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _normalize_openai_messages(raw_messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Convert standard OpenAI text & multimodal image_url messages into internal Qwen chat messages."""
     normalized: List[Dict[str, Any]] = []
@@ -74,11 +100,11 @@ def _normalize_openai_messages(raw_messages: List[Dict[str, Any]]) -> List[Dict[
                     url_val = img_info.get("url", "") if isinstance(img_info, dict) else str(img_info or "")
                     if url_val.startswith("data:"):
                         images_b64.append(url_val.split(",", 1)[-1])
-                    elif url_val.startswith(("http://", "https://")):
+                    elif url_val.startswith(("http://", "https://")) and _is_safe_public_image_url(url_val):
                         try:
-                            with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+                            with httpx.Client(timeout=15.0, follow_redirects=False) as client:
                                 r = client.get(url_val)
-                                if r.status_code == 200:
+                                if r.status_code == 200 and len(r.content) <= 20 * 1024 * 1024:
                                     images_b64.append(base64.b64encode(r.content).decode("ascii"))
                         except Exception:
                             pass

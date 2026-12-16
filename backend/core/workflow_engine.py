@@ -1,6 +1,8 @@
+import base64
 import copy
 import json
 import random
+import struct
 import threading
 import time
 import urllib.parse
@@ -123,10 +125,11 @@ def parse_workflow_fields(workflow: Dict[str, Any]) -> List[Dict[str, Any]]:
         default_val: Any,
         group: str = "general",
         order: int = 50,
+        exposed: bool = True,
         **extra: Any,
     ) -> None:
         # Skip linked inputs (arrays like ["4", 0])
-        if isinstance(default_val, (list, dict)):
+        if isinstance(default_val, (list, dict)) or default_val is None:
             return
         fields.append(
             {
@@ -138,9 +141,9 @@ def parse_workflow_fields(workflow: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "label": label,
                 "field_type": field_type,  # textarea | text | integer | float | seed | select | model_select | image | boolean
                 "default": default_val,
-                "group": group,  # prompt | media | model | canvas | sampler | advanced
+                "group": group,  # prompt | media | model | canvas | sampler | custom
                 "order": order,
-                "exposed": True,
+                "exposed": exposed,
                 **extra,
             }
         )
@@ -335,7 +338,50 @@ def parse_workflow_fields(workflow: Dict[str, Any]) -> List[Dict[str, Any]]:
                     sch_opts.insert(0, cur_sch)
                 _add_field(node_id, title, ctype, "scheduler", "调度器 (Scheduler)", "select", cur_sch, group="sampler", order=45, options=sch_opts)
 
-    fields.sort(key=lambda f: (f["order"], f["node_id"]))
+    # 6. Universal fallback scan: discover primitive inputs on custom / unrecognized nodes (unexposed by default so user can opt-in!)
+    seen_keys = {f["key"] for f in fields}
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        ctype = str(node.get("class_type", ""))
+        inputs = node.get("inputs", {})
+        if not isinstance(inputs, dict):
+            continue
+        meta = node.get("_meta") if isinstance(node.get("_meta"), dict) else {}
+        title = str(meta.get("title") or ctype)
+        for ik, iv in inputs.items():
+            ckey = f"{node_id}.{ik}"
+            if ckey in seen_keys or isinstance(iv, (list, dict)) or iv is None:
+                continue
+            if isinstance(iv, bool):
+                ftype = "boolean"
+            elif isinstance(iv, int):
+                ftype = "seed" if ik in ("seed", "noise_seed") else "integer"
+            elif isinstance(iv, float):
+                ftype = "float"
+            elif isinstance(iv, str):
+                if ik == "image" and "image" in ctype.lower() and "load" in ctype.lower():
+                    ftype = "image"
+                elif len(iv) > 60 or "\n" in iv or any(w in ik.lower() for w in ("prompt", "text", "caption")):
+                    ftype = "textarea"
+                else:
+                    ftype = "text"
+            else:
+                continue
+            _add_field(
+                node_id,
+                title,
+                ctype,
+                ik,
+                f"{title} · {ik}",
+                ftype,
+                iv,
+                group="custom",
+                order=85,
+                exposed=False,
+            )
+
+    fields.sort(key=lambda f: (f["order"], f["node_id"], f["input_key"]))
     return fields
 
 
@@ -473,12 +519,22 @@ class QuickStudioEngine:
         }
         target_file = storage_manager.get_quick_apps_dir() / f"{safe_id}.json"
         target_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        merged_fields = parse_workflow_fields(wf)
+        saved_overrides = {f["key"]: f for f in (custom_fields or []) if isinstance(f, dict) and "key" in f}
+        if saved_overrides:
+            for pf in merged_fields:
+                ov = saved_overrides.get(pf["key"])
+                if ov:
+                    pf["label"] = ov.get("label", pf["label"])
+                    pf["exposed"] = ov.get("exposed", pf["exposed"])
+                    if "default" in ov:
+                        pf["default"] = ov["default"]
         return {
             "id": safe_id,
             "name": payload["_hub_meta"]["name"],
             "description": payload["_hub_meta"]["description"],
             "builtin": False,
-            "fields": parse_workflow_fields(wf),
+            "fields": merged_fields,
             "node_count": len(wf),
         }
 
@@ -500,7 +556,7 @@ class QuickStudioEngine:
         # Also attempt ComfyUI /upload/image endpoint if ComfyUI is currently running
         comfy_url = f"http://{COMFY_HOST}:{COMFY_PORT}/upload/image"
         try:
-            with httpx.Client(timeout=10.0) as client:
+            with httpx.Client(timeout=10.0, trust_env=False) as client:
                 resp = client.post(
                     comfy_url,
                     files={"image": (safe_name, content, "application/octet-stream")},
@@ -564,7 +620,7 @@ class QuickStudioEngine:
         prompt_url = f"http://{COMFY_HOST}:{COMFY_PORT}/prompt"
         client_id = f"{self._client_id}-{uuid.uuid4().hex[:6]}"
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=15.0, trust_env=False) as client:
                 resp = client.post(prompt_url, json={"prompt": wf, "client_id": client_id})
         except httpx.RequestError as exc:
             raise RuntimeError(f"无法连接本地 ComfyUI 服务 (:{COMFY_PORT})，请先在控制台启动 ComfyUI！({exc})") from exc
@@ -589,6 +645,7 @@ class QuickStudioEngine:
             "current_node": None,
             "current_node_title": "等待队列调度...",
             "used_seeds": used_seeds,
+            "live_preview": None,
             "outputs": [],
             "error": None,
             "started_at": time.time(),
@@ -618,7 +675,35 @@ class QuickStudioEngine:
                         continue
 
                     if isinstance(msg, bytes):
-                        # Binary latent preview frame — skip
+                        # Decode ComfyUI binary latent preview frame (Event 1 = PREVIEW_IMAGE, Event 4 = PREVIEW_IMAGE_WITH_METADATA)
+                        now_ts = time.time()
+                        if len(msg) > 8 and now_ts - float(job.get("_last_preview_ts") or 0) >= 0.25:
+                            try:
+                                ev_type = struct.unpack(">I", msg[:4])[0]
+                                img_bytes: Optional[bytes] = None
+                                mime = "image/jpeg"
+                                if ev_type == 1:
+                                    fmt_code = struct.unpack(">I", msg[4:8])[0]
+                                    mime = "image/png" if fmt_code == 2 else "image/jpeg"
+                                    img_bytes = msg[8:]
+                                elif ev_type == 4:
+                                    meta_len = struct.unpack(">I", msg[4:8])[0]
+                                    if 8 + meta_len < len(msg):
+                                        try:
+                                            meta_obj = json.loads(msg[8 : 8 + meta_len].decode("utf-8", "ignore"))
+                                            if isinstance(meta_obj, dict) and meta_obj.get("image_type"):
+                                                mime = str(meta_obj["image_type"])
+                                        except Exception:
+                                            pass
+                                        img_bytes = msg[8 + meta_len :]
+                                if img_bytes:
+                                    b64 = base64.b64encode(img_bytes).decode("ascii")
+                                    job["_last_preview_ts"] = now_ts
+                                    job["live_preview"] = f"data:{mime};base64,{b64}"
+                                    emit_copy = {k: v for k, v in job.items() if not k.startswith("_")}
+                                    self._emit({"type": "studio_job", "job": emit_copy})
+                            except Exception:
+                                pass
                         continue
 
                     data = json.loads(msg)
@@ -628,7 +713,7 @@ class QuickStudioEngine:
                     if mtype == "execution_start" and mdata.get("prompt_id") == prompt_id:
                         job["status"] = "running"
                         job["current_node_title"] = "开始执行工作流..."
-                        self._emit({"type": "studio_job", "job": dict(job)})
+                        self._emit({"type": "studio_job", "job": {k: v for k, v in job.items() if not k.startswith("_")}})
 
                     elif mtype == "executing" and mdata.get("prompt_id") == prompt_id:
                         nid = mdata.get("node")
@@ -637,8 +722,9 @@ class QuickStudioEngine:
                             self._collect_history_outputs(prompt_id, job)
                             job["status"] = "completed"
                             job["progress"] = 100.0
+                            job["live_preview"] = None
                             job["current_node_title"] = "生成完成"
-                            self._emit({"type": "studio_job", "job": dict(job)})
+                            self._emit({"type": "studio_job", "job": {k: v for k, v in job.items() if not k.startswith("_")}})
                             break
                         else:
                             job["status"] = "running"
@@ -646,7 +732,7 @@ class QuickStudioEngine:
                             node_obj = wf.get(str(nid), {})
                             ntitle = (node_obj.get("_meta") or {}).get("title") or node_obj.get("class_type") or f"Node {nid}"
                             job["current_node_title"] = f"正在执行: {ntitle}"
-                            self._emit({"type": "studio_job", "job": dict(job)})
+                            self._emit({"type": "studio_job", "job": {k: v for k, v in job.items() if not k.startswith("_")}})
 
                     elif mtype == "progress" and (not mdata.get("prompt_id") or mdata.get("prompt_id") == prompt_id):
                         val = int(mdata.get("value", 0))
@@ -655,13 +741,14 @@ class QuickStudioEngine:
                         job["step"] = val
                         job["max_steps"] = mx
                         job["progress"] = round(val / mx * 100.0, 1) if mx > 0 else 0.0
-                        self._emit({"type": "studio_job", "job": dict(job)})
+                        self._emit({"type": "studio_job", "job": {k: v for k, v in job.items() if not k.startswith("_")}})
 
                     elif mtype == "execution_error" and mdata.get("prompt_id") == prompt_id:
                         job["status"] = "error"
+                        job["live_preview"] = None
                         job["error"] = mdata.get("exception_message") or "节点执行异常"
                         job["current_node_title"] = "执行出错"
-                        self._emit({"type": "studio_job", "job": dict(job)})
+                        self._emit({"type": "studio_job", "job": {k: v for k, v in job.items() if not k.startswith("_")}})
                         break
         except Exception as exc:
             # Fallback history poll
@@ -679,7 +766,7 @@ class QuickStudioEngine:
     def _collect_history_outputs(self, prompt_id: str, job: Dict[str, Any]) -> bool:
         hist_url = f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}"
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
                 resp = client.get(hist_url)
                 if resp.status_code != 200:
                     return False
@@ -722,11 +809,11 @@ class QuickStudioEngine:
     def get_job(self, prompt_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             j = self._jobs.get(prompt_id)
-            return dict(j) if j else None
+            return {k: v for k, v in j.items() if not k.startswith("_")} if j else None
 
     def interrupt(self) -> bool:
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
                 resp = client.post(f"http://{COMFY_HOST}:{COMFY_PORT}/interrupt")
                 return resp.status_code == 200
         except Exception:

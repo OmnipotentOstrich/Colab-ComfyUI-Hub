@@ -76,11 +76,46 @@ function splitInlineThinking(rawContent: string, explicitThinking?: string): {
 
 function extractBestPromptForStudio(content: string): string {
   const { answer } = splitInlineThinking(content);
-  const codeMatches = [...answer.matchAll(/```(?:[a-zA-Z]*)\n([\s\S]*?)```/g)];
+  const codeMatches = [...answer.matchAll(/```(?:[a-zA-Z0-9_-]*)\n([\s\S]*?)```/g)];
   if (codeMatches.length > 0) {
     return codeMatches[codeMatches.length - 1][1].trim();
   }
   return answer.trim();
+}
+
+interface AnswerSegment {
+  type: 'text' | 'code';
+  lang: string;
+  content: string;
+}
+
+function parseAnswerSegments(answer: string): AnswerSegment[] {
+  if (!answer) return [];
+  const segments: AnswerSegment[] = [];
+  const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(answer)) !== null) {
+    if (match.index > lastIdx) {
+      const textPart = answer.slice(lastIdx, match.index);
+      if (textPart.trim()) {
+        segments.push({ type: 'text', lang: '', content: textPart });
+      }
+    }
+    segments.push({
+      type: 'code',
+      lang: match[1] || 'prompt / code',
+      content: match[2].replace(/\n$/, ''),
+    });
+    lastIdx = regex.lastIndex;
+  }
+  if (lastIdx < answer.length) {
+    const rest = answer.slice(lastIdx);
+    if (rest) {
+      segments.push({ type: 'text', lang: '', content: rest });
+    }
+  }
+  return segments;
 }
 
 export const QwenChatPage: React.FC<QwenChatPageProps> = ({
@@ -293,24 +328,15 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
     }
   };
 
-  const handleSendMessage = async () => {
-    if ((!inputText.trim() && pendingImages.length === 0) || streaming) return;
+  const streamAssistantReply = async (nextHistory: QwenChatMessage[]) => {
     if (!selectedModel) {
       notify('请先选择或部署一个 Qwen 模型！', 'error');
       setSubTab('deploy');
       return;
     }
 
-    const userMsg: QwenChatMessage = {
-      role: 'user',
-      content: inputText.trim(),
-      images: pendingImages.length > 0 ? [...pendingImages] : undefined,
-    };
-    const nextHistory: QwenChatMessage[] = [...messages, userMsg];
     const assistantPlaceholder: QwenChatMessage = { role: 'assistant', content: '', thinking: '' };
     setMessages([...nextHistory, assistantPlaceholder]);
-    setInputText('');
-    setPendingImages([]);
     setStreaming(true);
 
     const payloadMessages: QwenChatMessage[] = [];
@@ -409,6 +435,38 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
       setStreaming(false);
       abortRef.current = null;
     }
+  };
+
+  const handleSendMessage = async () => {
+    if ((!inputText.trim() && pendingImages.length === 0) || streaming) return;
+    if (!selectedModel) {
+      notify('请先选择或部署一个 Qwen 模型！', 'error');
+      setSubTab('deploy');
+      return;
+    }
+
+    const userMsg: QwenChatMessage = {
+      role: 'user',
+      content: inputText.trim(),
+      images: pendingImages.length > 0 ? [...pendingImages] : undefined,
+    };
+    const nextHistory: QwenChatMessage[] = [...messages, userMsg];
+    setInputText('');
+    setPendingImages([]);
+    await streamAssistantReply(nextHistory);
+  };
+
+  const handleRegenerateLast = async () => {
+    if (streaming || messages.length === 0) return;
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx === -1) return;
+    await streamAssistantReply(messages.slice(0, lastUserIdx + 1));
   };
 
   // ---------- Engine & Model Deployment Handlers ----------
@@ -582,12 +640,33 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
   };
 
   const handleDeleteModel = async (name: string) => {
+    if (!window.confirm(`确定删除模型 ${name}？此操作无法撤销。`)) return;
     try {
-      await apiFetch('/api/qwen/models/delete', {
+      const res = await apiFetch<{ ok: boolean }>('/api/qwen/models/delete', {
         method: 'POST',
         body: JSON.stringify({ name }),
       });
+      if (!res.ok) throw new Error('模型不存在或已被移除，请刷新列表');
       notify(`已删除模型 ${name}`);
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleCancelQwenTask = async (taskId: string) => {
+    try {
+      await apiFetch(`/api/qwen/tasks/${taskId}/cancel`, { method: 'POST' });
+      notify('已请求取消该下载任务并清理临时分片');
+      loadQwenOverview();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleClearQwenTasks = async () => {
+    try {
+      await apiFetch('/api/qwen/tasks/clear', { method: 'POST' });
       loadQwenOverview();
     } catch (err: any) {
       notify(err.message, 'error');
@@ -988,9 +1067,57 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                           </div>
                         )}
 
-                        <div className="whitespace-pre-wrap break-words">
-                          {answer || (streaming && idx === messages.length - 1 ? '思考生成中...' : '')}
-                        </div>
+                        {isUser ? (
+                          <div className="whitespace-pre-wrap break-words">{answer}</div>
+                        ) : answer ? (
+                          <div className="space-y-2.5">
+                            {parseAnswerSegments(answer).map((seg, sIdx) =>
+                              seg.type === 'code' ? (
+                                <div
+                                  key={sIdx}
+                                  className="rounded-xl overflow-hidden border border-white/[0.1] bg-[#0a0d15]"
+                                >
+                                  <div className="px-3 py-1.5 bg-white/[0.04] border-b border-white/[0.07] flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-mono text-zinc-400">{seg.lang}</span>
+                                    <div className="flex items-center gap-3">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          copyToClipboard(`code-${idx}-${sIdx}`, seg.content)
+                                        }
+                                        className="inline-flex items-center gap-1 text-zinc-300 hover:text-white"
+                                      >
+                                        {copiedId === `code-${idx}-${sIdx}` ? (
+                                          <Check className="w-3 h-3 text-emerald-400" />
+                                        ) : (
+                                          <Copy className="w-3 h-3" />
+                                        )}
+                                        <span>复制代码段</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onSendPromptToStudio(seg.content.trim())}
+                                        className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 font-medium"
+                                      >
+                                        <Sparkles className="w-3 h-3" />
+                                        <span>送入生图台</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <pre className="p-3 text-xs font-mono text-emerald-200/95 whitespace-pre-wrap break-words overflow-x-auto">
+                                    {seg.content}
+                                  </pre>
+                                </div>
+                              ) : (
+                                <div key={sIdx} className="whitespace-pre-wrap break-words">
+                                  {seg.content}
+                                </div>
+                              )
+                            )}
+                          </div>
+                        ) : streaming && idx === messages.length - 1 ? (
+                          <div className="text-zinc-400 text-xs">思考生成中...</div>
+                        ) : null}
                       </div>
 
                       {!isUser && answer && (
@@ -1005,8 +1132,19 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                             ) : (
                               <Copy className="w-3 h-3" />
                             )}
-                            <span>复制回复</span>
+                            <span>复制全文</span>
                           </button>
+
+                          {!streaming && idx === messages.length - 1 && (
+                            <button
+                              type="button"
+                              onClick={handleRegenerateLast}
+                              className="inline-flex items-center gap-1 hover:text-zinc-200"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>重新生成</span>
+                            </button>
+                          )}
 
                           <button
                             type="button"
@@ -1483,36 +1621,64 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
           {/* Active Deployment / Pull Tasks */}
           {qwenState?.tasks && qwenState.tasks.length > 0 && (
             <div className="studio-card p-5 space-y-3">
-              <h4 className="text-sm font-semibold text-white">模型部署与拉取进度</h4>
+              <div className="flex items-center justify-between">
+                <h4 className="text-sm font-semibold text-white">模型部署与拉取进度</h4>
+                {qwenState.tasks.some((t) => t.status !== 'running') && (
+                  <button
+                    type="button"
+                    onClick={handleClearQwenTasks}
+                    className="text-xs text-zinc-400 hover:text-white"
+                  >
+                    清理已结束记录
+                  </button>
+                )}
+              </div>
               <div className="space-y-2.5">
                 {qwenState.tasks.map((t) => (
                   <div
                     key={t.id}
                     className="bg-[#0b0e16] border border-white/[0.07] rounded-lg p-3 space-y-2"
                   >
-                    <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-zinc-200">{t.title}</span>
-                      <span
-                        className={`font-mono ${
-                          t.status === 'error'
-                            ? 'text-rose-400'
-                            : t.status === 'completed'
-                            ? 'text-emerald-400'
-                            : 'text-sky-300'
-                        }`}
-                      >
-                        {t.status === 'completed'
-                          ? '100% 已完成'
-                          : t.status === 'error'
-                          ? '失败'
-                          : `${t.progress}%`}
-                      </span>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span
+                          className={`font-mono ${
+                            t.status === 'error'
+                              ? 'text-rose-400'
+                              : t.status === 'cancelled'
+                              ? 'text-amber-400'
+                              : t.status === 'completed'
+                              ? 'text-emerald-400'
+                              : 'text-sky-300'
+                          }`}
+                        >
+                          {t.status === 'completed'
+                            ? '100% 已完成'
+                            : t.status === 'cancelled'
+                            ? '已取消'
+                            : t.status === 'error'
+                            ? '失败'
+                            : `${t.progress}%`}
+                        </span>
+                        {t.status === 'running' && (
+                          <button
+                            type="button"
+                            onClick={() => handleCancelQwenTask(t.id)}
+                            className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-[11px]"
+                          >
+                            取消任务
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div className="w-full h-1.5 bg-white/[0.06] rounded-full overflow-hidden">
                       <div
                         className={`h-full transition-all duration-300 ${
                           t.status === 'error'
                             ? 'bg-rose-500'
+                            : t.status === 'cancelled'
+                            ? 'bg-amber-500'
                             : t.status === 'completed'
                             ? 'bg-emerald-500'
                             : 'bg-indigo-500'

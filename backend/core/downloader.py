@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from backend.core.config import COMFY_DIR, PRESETS_DIR, settings_manager
-from backend.core.storage import MODEL_SUBDIRS, sanitize_model_subdir, storage_manager
+from backend.core.download_auth import download_headers, safe_for_aria2, trusted_origin
+from backend.core.storage import sanitize_model_subdir, storage_manager
 
 ARIA2_PROGRESS_RE = re.compile(
     r"\[#[0-9a-fA-F]+\s+([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)\((\d+)%\).*?DL:([0-9.]+[A-Za-z]+)(?:\s+ETA:([0-9A-Za-z]+))?\]"
@@ -358,14 +359,13 @@ class ModelDownloadManager:
     def _prepare_authenticated_download(self, raw_url: str, explicit_filename: str) -> Tuple[str, Dict[str, str], str]:
         """Resolve auth tokens, pre-resolve Civitai CDN signed redirect & extract true filename."""
         cfg = settings_manager.get_all()
-        hf_token = (cfg.get("hf_token") or "").strip()
         civitai_token = (cfg.get("civitai_token") or "").strip()
         url = normalize_download_url(raw_url)
-        headers: Dict[str, str] = {"User-Agent": "Colab-ComfyUI-Hub/1.0"}
+        headers = download_headers(url)
         resolved_filename = explicit_filename
 
         # Civitai: attach token query param and pre-resolve 307 redirect so aria2c won't send conflicting headers to S3/R2
-        if "civitai.com" in url:
+        if trusted_origin(url, "civitai.com"):
             parsed = urllib.parse.urlsplit(url)
             q = dict(urllib.parse.parse_qsl(parsed.query))
             if civitai_token and "token" not in q:
@@ -390,9 +390,6 @@ class ModelDownloadManager:
                         url = authed_civitai_url
             except Exception:
                 url = authed_civitai_url
-
-        elif "huggingface.co" in url and hf_token:
-            headers["Authorization"] = f"Bearer {hf_token}"
 
         if not resolved_filename:
             path_tail = urllib.parse.unquote(urllib.parse.urlsplit(url).path.split("/")[-1]).strip()
@@ -427,7 +424,7 @@ class ModelDownloadManager:
                     task.dest_path = str(dest_file)
 
                     aria2_bin = shutil.which("aria2c")
-                    if aria2_bin:
+                    if aria2_bin and safe_for_aria2(headers):
                         task.engine = "aria2c"
                         self._download_with_aria2(aria2_bin, task, final_url, headers, dest_dir, resolved_name)
                     else:
@@ -458,12 +455,6 @@ class ModelDownloadManager:
         owner, repo, branch = hf_repo
         parsed = urllib.parse.urlsplit(task.url)
         host = f"{parsed.scheme}://{parsed.netloc}"
-        cfg = settings_manager.get_all()
-        hf_token = (cfg.get("hf_token") or "").strip()
-        headers: Dict[str, str] = {"User-Agent": "Colab-ComfyUI-Hub/1.0"}
-        if hf_token:
-            headers["Authorization"] = f"Bearer {hf_token}"
-
         folder_name = Path(task.filename.strip() if task.filename else repo).name
         task.title = f"{owner}/{repo} (完整仓库 -> {task.subdir}/{folder_name})"
         base_dest = storage_manager.get_model_target_dir(task.subdir, task.target_location) / folder_name
@@ -472,7 +463,7 @@ class ModelDownloadManager:
 
         tree_api = f"{host}/api/models/{owner}/{repo}/tree/{branch}?recursive=true"
         with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-            resp = client.get(tree_api, headers=headers)
+            resp = client.get(tree_api, headers=download_headers(tree_api))
             if resp.status_code != 200:
                 raise RuntimeError(f"读取 HuggingFace 仓库文件树失败 (HTTP {resp.status_code})")
             entries = [
@@ -499,9 +490,12 @@ class ModelDownloadManager:
             target_file.parent.mkdir(parents=True, exist_ok=True)
             task.downloaded_text = f"文件 {idx}/{total_files}"
             task.total_text = rpath
-            if aria2_bin:
+            headers = download_headers(file_url)
+            if aria2_bin and safe_for_aria2(headers):
+                task.engine = "aria2c"
                 self._download_with_aria2(aria2_bin, task, file_url, headers, target_file.parent, target_file.name)
             else:
+                task.engine = "httpx"
                 self._download_with_httpx(task, file_url, headers, target_file)
             task.progress = round(idx / total_files * 100.0, 1)
 
@@ -577,8 +571,11 @@ class ModelDownloadManager:
         dest_file: Path,
     ) -> None:
         part_file = Path(str(dest_file) + ".part")
+        if part_file.is_symlink():
+            raise ValueError("不允许写入软链接临时文件")
         existing_bytes = part_file.stat().st_size if part_file.exists() else 0
         req_headers = dict(headers)
+        req_headers["Accept-Encoding"] = "identity"
         if existing_bytes > 0:
             req_headers["Range"] = f"bytes={existing_bytes}-"
 
@@ -595,10 +592,7 @@ class ModelDownloadManager:
             with client.stream("GET", url, headers=req_headers) as resp:
                 if resp.status_code in (401, 403):
                     raise RuntimeError(f"鉴权被拒绝 (HTTP {resp.status_code})，请检查 HuggingFace 或 Civitai Token 配置")
-                if resp.status_code == 416:
-                    # Range already satisfied
-                    existing_bytes = 0
-                elif resp.status_code >= 400:
+                if resp.status_code not in (200, 206):
                     raise RuntimeError(f"下载请求失败 (HTTP {resp.status_code})")
 
                 is_partial = resp.status_code == 206
@@ -608,6 +602,11 @@ class ModelDownloadManager:
 
                 content_len = int(resp.headers.get("content-length") or 0)
                 total_bytes = (existing_bytes + content_len) if content_len > 0 else 0
+                if is_partial:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp.headers.get("content-range", ""))
+                    if not match or int(match[1]) != existing_bytes or int(match[2]) + 1 != int(match[3]):
+                        raise RuntimeError("续传范围不匹配，已保留临时文件")
+                    total_bytes = int(match[3])
                 task.total_text = _fmt_bytes(total_bytes) if total_bytes > 0 else "未知"
 
                 downloaded = existing_bytes
@@ -637,9 +636,9 @@ class ModelDownloadManager:
                             bytes_since_tick = 0
 
         if not task._cancel_flag:
-            if dest_file.exists():
-                dest_file.unlink()
-            part_file.rename(dest_file)
+            if (total_bytes and downloaded != total_bytes) or (not downloaded and dest_file.suffix.lower() in MODEL_EXTENSIONS):
+                raise RuntimeError("下载文件长度异常，已保留原文件")
+            part_file.replace(dest_file)
 
 
 download_manager = ModelDownloadManager()

@@ -13,13 +13,16 @@ import {
   X,
   Check,
   RefreshCw,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { ComfyStatus, QuickApp, StudioJob, WorkflowField } from '../types';
-import { apiFetch, withAuthUrl } from '../services/api';
+import { apiFetch } from '../services/api';
 
 interface QuickStudioPageProps {
   comfy: ComfyStatus | null;
   latestJobEvent: StudioJob | null;
+  onActiveJobChange?: (job: StudioJob | null) => void;
   incomingPrompt?: string | null;
   onConsumeIncomingPrompt?: () => void;
   notify: (msg: string, type?: 'success' | 'error') => void;
@@ -28,6 +31,7 @@ interface QuickStudioPageProps {
 export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
   comfy,
   latestJobEvent,
+  onActiveJobChange,
   incomingPrompt,
   onConsumeIncomingPrompt,
   notify,
@@ -37,8 +41,9 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
   const [formValues, setFormValues] = useState<Record<string, any>>({});
   const [randomizeSeed, setRandomizeSeed] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [activeJob, setActiveJob] = useState<StudioJob | null>(null);
+  const [activeJob, setActiveJob] = useState<StudioJob | null>(latestJobEvent);
   const [selectedPreviewIdx, setSelectedPreviewIdx] = useState(0);
+  const [showCustomParsedFields, setShowCustomParsedFields] = useState(true);
 
   // Import Custom API JSON Modal state
   const [showImporter, setShowImporter] = useState(false);
@@ -135,6 +140,7 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
         }),
       });
       setActiveJob(res.job);
+      if (onActiveJobChange) onActiveJobChange(res.job);
       if (res.job.used_seeds) {
         setFormValues((prev) => ({ ...prev, ...res.job.used_seeds }));
       }
@@ -172,7 +178,13 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
       if (!importName) {
         setImportName(file.name.replace(/\.json$/i, ''));
       }
-      notify(`成功识别 ${res.node_count} 个节点，自动提取了 ${res.fields.length} 个可调参数`);
+      const stdCount = res.fields.filter((f) => f.group !== 'custom').length;
+      const customCount = res.fields.length - stdCount;
+      notify(
+        `成功识别 ${res.node_count} 个节点：自动匹配 ${stdCount} 项核心参数${
+          customCount > 0 ? `，并发现 ${customCount} 项自定义节点参数可供勾选` : ''
+        }`
+      );
     } catch (err: any) {
       notify(err.message || '解析工作流 JSON 失败', 'error');
     }
@@ -405,6 +417,27 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
                             <span>每次点击出图自动随机种子</span>
                           </label>
                         </div>
+                      ) : field.field_type === 'boolean' ? (
+                        <label className="inline-flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer bg-white/[0.02] border border-white/[0.07] rounded-lg px-3 py-2">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(val)}
+                            onChange={(e) =>
+                              setFormValues((p) => ({ ...p, [field.key]: e.target.checked }))
+                            }
+                            className="rounded border-white/20 bg-black/40 text-indigo-500"
+                          />
+                          <span>{val ? '已启用 (True)' : '已关闭 (False)'}</span>
+                        </label>
+                      ) : field.field_type === 'text' ? (
+                        <input
+                          type="text"
+                          value={String(val)}
+                          onChange={(e) =>
+                            setFormValues((p) => ({ ...p, [field.key]: e.target.value }))
+                          }
+                          className="studio-input w-full text-xs"
+                        />
                       ) : (
                         <div className="flex items-center gap-3">
                           {field.min !== undefined && field.max !== undefined && (
@@ -532,7 +565,7 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
             {mainOutput ? (
               mainOutput.filename.match(/\.(mp4|webm)$/i) ? (
                 <video
-                  src={withAuthUrl(mainOutput.preview_url)}
+                  src={mainOutput.preview_url}
                   controls
                   autoPlay
                   loop
@@ -540,11 +573,22 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
                 />
               ) : (
                 <img
-                  src={withAuthUrl(mainOutput.preview_url)}
+                  src={mainOutput.preview_url}
                   alt={mainOutput.filename}
                   className="max-w-full max-h-full object-contain"
                 />
               )
+            ) : activeJob?.live_preview ? (
+              <div className="relative w-full h-full flex items-center justify-center">
+                <img
+                  src={activeJob.live_preview}
+                  alt="Live latent preview"
+                  className="max-w-full max-h-full object-contain opacity-95"
+                />
+                <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-black/75 border border-indigo-400/30 text-[11px] text-indigo-300 font-medium backdrop-blur-sm">
+                  ⚡ 实时采样潜空间预览
+                </span>
+              </div>
             ) : (
               <div className="text-center p-6 text-zinc-600 space-y-2">
                 <ImageIcon className="w-10 h-10 mx-auto opacity-40" />
@@ -565,7 +609,7 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
                   }`}
                 >
                   <img
-                    src={withAuthUrl(out.preview_url)}
+                    src={out.preview_url}
                     alt={out.filename}
                     className="w-full h-full object-cover"
                   />
@@ -579,7 +623,7 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
           <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.07]">
             <span className="text-xs font-mono text-zinc-400 truncate">{mainOutput.filename}</span>
             <a
-              href={withAuthUrl(mainOutput.preview_url)}
+              href={mainOutput.preview_url}
               download={mainOutput.filename}
               className="studio-btn-secondary text-xs py-1.5"
             >
@@ -655,42 +699,103 @@ export const QuickStudioPage: React.FC<QuickStudioPageProps> = ({
                     </div>
                   </div>
 
-                  <div>
-                    <div className="text-xs font-semibold text-zinc-300 mb-2">
-                      勾选要暴露到简化表单的参数（可自定义中文名称）：
+                  <div className="space-y-3">
+                    <div className="text-xs font-semibold text-zinc-300">
+                      1. 标准核心参数（已默认暴露到简化表单，可自定义中文名称）：
                     </div>
-                    <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                      {parsedFields.map((pf, idx) => (
-                        <div
-                          key={pf.key}
-                          className="flex items-center gap-3 bg-[#0b0e16] border border-white/[0.07] rounded-lg px-3 py-2"
+                    <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+                      {parsedFields.map((pf, idx) => {
+                        if (pf.group === 'custom') return null;
+                        return (
+                          <div
+                            key={pf.key}
+                            className="flex items-center gap-3 bg-[#0b0e16] border border-white/[0.07] rounded-lg px-3 py-2"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={pf.exposed}
+                              onChange={(e) => {
+                                const next = [...parsedFields];
+                                next[idx] = { ...pf, exposed: e.target.checked };
+                                setParsedFields(next);
+                              }}
+                              className="rounded border-white/20 bg-black/40 text-indigo-500"
+                            />
+                            <input
+                              type="text"
+                              value={pf.label}
+                              onChange={(e) => {
+                                const next = [...parsedFields];
+                                next[idx] = { ...pf, label: e.target.value };
+                                setParsedFields(next);
+                              }}
+                              className="bg-black/40 border border-white/[0.08] rounded px-2 py-1 text-xs text-zinc-200 flex-1"
+                            />
+                            <span className="text-[11px] font-mono text-zinc-500 shrink-0">
+                              #{pf.node_id} {pf.class_type}.{pf.input_key}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {parsedFields.some((pf) => pf.group === 'custom') && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowCustomParsedFields((v) => !v)}
+                          className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300 hover:text-indigo-200 mb-2"
                         >
-                          <input
-                            type="checkbox"
-                            checked={pf.exposed}
-                            onChange={(e) => {
-                              const next = [...parsedFields];
-                              next[idx] = { ...pf, exposed: e.target.checked };
-                              setParsedFields(next);
-                            }}
-                            className="rounded border-white/20 bg-black/40 text-indigo-500"
-                          />
-                          <input
-                            type="text"
-                            value={pf.label}
-                            onChange={(e) => {
-                              const next = [...parsedFields];
-                              next[idx] = { ...pf, label: e.target.value };
-                              setParsedFields(next);
-                            }}
-                            className="bg-black/40 border border-white/[0.08] rounded px-2 py-1 text-xs text-zinc-200 flex-1"
-                          />
-                          <span className="text-[11px] font-mono text-zinc-500 shrink-0">
-                            #{pf.node_id} {pf.class_type}.{pf.input_key}
+                          {showCustomParsedFields ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            2. 🧩 自定义与高级节点参数（共{' '}
+                            {parsedFields.filter((f) => f.group === 'custom').length}{' '}
+                            项，按需勾选暴露到面板）
                           </span>
-                        </div>
-                      ))}
-                    </div>
+                        </button>
+                        {showCustomParsedFields && (
+                          <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                            {parsedFields.map((pf, idx) => {
+                              if (pf.group !== 'custom') return null;
+                              return (
+                                <div
+                                  key={pf.key}
+                                  className="flex items-center gap-3 bg-[#0b0e16]/80 border border-indigo-500/15 rounded-lg px-3 py-2"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={pf.exposed}
+                                    onChange={(e) => {
+                                      const next = [...parsedFields];
+                                      next[idx] = { ...pf, exposed: e.target.checked };
+                                      setParsedFields(next);
+                                    }}
+                                    className="rounded border-white/20 bg-black/40 text-indigo-500"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={pf.label}
+                                    onChange={(e) => {
+                                      const next = [...parsedFields];
+                                      next[idx] = { ...pf, label: e.target.value };
+                                      setParsedFields(next);
+                                    }}
+                                    className="bg-black/40 border border-white/[0.08] rounded px-2 py-1 text-xs text-zinc-200 flex-1"
+                                  />
+                                  <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                                    #{pf.node_id} {pf.class_type}.{pf.input_key}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </>
               )}
