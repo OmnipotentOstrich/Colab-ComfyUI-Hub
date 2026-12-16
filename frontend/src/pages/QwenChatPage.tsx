@@ -550,6 +550,37 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
     }
   };
 
+  const handleDeployPreset = async (p: QwenPreset) => {
+    if (p.engine === 'llamacpp' && p.shard_urls && p.shard_urls.length > 0) {
+      setBusy(true);
+      try {
+        await apiFetch('/api/qwen/deploy-modular-gguf', {
+          method: 'POST',
+          body: JSON.stringify({
+            shard_urls: p.shard_urls,
+            alias: p.alias || p.id,
+            auto_complete_shards: true,
+            lora_urls: p.lora_urls || [],
+            mmproj_url: p.mmproj_url || undefined,
+            ctx_size: p.ctx_size || 131072,
+            n_gpu_layers: p.n_gpu_layers ?? 99,
+            flash_attn: p.flash_attn ?? true,
+            kv_cache_type: p.kv_cache_type || 'q8_0',
+            extra_args: '',
+          }),
+        });
+        notify(`已启动一键部署: ${p.name}，请在上方进度栏查看实时下载速率！`);
+        loadQwenOverview();
+      } catch (err: any) {
+        notify(err.message, 'error');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    await handlePullTag(p.tag);
+  };
+
   const handleDeployModularGGUF = async (e: React.FormEvent) => {
     e.preventDefault();
     const shards = shardUrlsText
@@ -1793,16 +1824,16 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
             )}
           </div>
 
-          {/* Official Qwen Quick Presets & Direct Ollama Tag Pull */}
+          {/* Dedicated One-Click Model Preset */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h4 className="text-sm font-semibold text-white">官方 Qwen3 / Qwen2.5 / VL 精选一键部署</h4>
+              <h4 className="text-sm font-semibold text-white">⚡ 专属模型一键部署</h4>
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   value={quickOllamaTag}
                   onChange={(e) => setQuickOllamaTag(e.target.value)}
-                  placeholder="输入任意 Ollama 标签或 hf.co/作者/GGUF仓库..."
+                  placeholder="可选：输入任意其他 Ollama 标签直接拉取..."
                   className="studio-input py-1.5 text-xs font-mono w-72"
                 />
                 <button
@@ -1816,43 +1847,49 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               {presets.map((p) => {
                 const isInstalled = installedModels.some((m) => m.name === p.tag);
                 return (
                   <div
                     key={p.id}
-                    className="studio-card p-4 flex flex-col justify-between space-y-3"
+                    className="studio-card p-5 flex flex-col justify-between space-y-3 border-indigo-500/30"
                   >
                     <div>
                       <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs font-semibold text-white">{p.name}</span>
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 shrink-0">
-                          {p.size_gb}G
+                        <span className="text-sm font-semibold text-white">{p.name}</span>
+                        <span className="text-xs font-mono px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 shrink-0">
+                          {p.size_gb} GB
                         </span>
                       </div>
-                      <div className="text-[10px] text-amber-300/90 mt-1">{p.vram_recommend}</div>
-                      <p className="text-[11px] text-zinc-400 mt-2 leading-relaxed">
+                      <div className="text-[11px] text-emerald-300/90 mt-1.5 font-medium">
+                        {p.vram_recommend}
+                      </div>
+                      <p className="text-xs text-zinc-400 mt-2 leading-relaxed">
                         {p.description}
                       </p>
                     </div>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => {
                         if (isInstalled) {
                           setSelectedModel(p.tag);
                           setSubTab('chat');
                         } else {
-                          handlePullTag(p.tag);
+                          handleDeployPreset(p);
                         }
                       }}
                       className={
                         isInstalled
-                          ? 'studio-btn-secondary w-full text-xs py-1.5 border-emerald-500/30 text-emerald-300'
-                          : 'studio-btn-primary w-full text-xs py-1.5'
+                          ? 'studio-btn-secondary w-full text-xs py-2 border-emerald-500/30 text-emerald-300'
+                          : 'studio-btn-primary w-full text-xs py-2'
                       }
                     >
-                      {isInstalled ? '已就绪 · 去对话' : `一键拉取 (${p.tag})`}
+                      <Rocket className="w-4 h-4" />
+                      <span>
+                        {isInstalled ? '已就绪 · 立即开始对话' : `一键拉取并部署 (${p.tag})`}
+                      </span>
                     </button>
                   </div>
                 );

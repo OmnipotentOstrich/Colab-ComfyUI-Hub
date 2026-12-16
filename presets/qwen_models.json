@@ -1,84 +1,25 @@
 {
   "presets": [
     {
-      "id": "qwen3:8b",
-      "name": "Qwen3 8B (新一代主力对话+思考双模)",
-      "tag": "qwen3:8b",
-      "size_gb": 5.2,
-      "vram_recommend": "T4 (15GB) / L4 / A100 流畅",
-      "vision": false,
-      "thinking": true,
-      "description": "阿里 Qwen3 8B 旗舰均衡版，支持开启/关闭深度思考 (<think>)，中文写作、代码与提示词扩写极强。"
-    },
-    {
-      "id": "qwen3:14b",
-      "name": "Qwen3 14B (高智商进阶版)",
-      "tag": "qwen3:14b",
-      "size_gb": 9.3,
-      "vram_recommend": "T4 (可用) / L4 (24G) / A100 推荐",
-      "vision": false,
-      "thinking": true,
-      "description": "14B 参数量推理与指令遵循能力显著跃升，适合复杂逻辑对话与精细长篇生图 Prompt 编写。"
-    },
-    {
-      "id": "qwen3:32b",
-      "name": "Qwen3 32B (A100 满血旗舰版)",
-      "tag": "qwen3:32b",
-      "size_gb": 20.0,
-      "vram_recommend": "A100 (40GB / 80GB) 强烈推荐",
-      "vision": false,
-      "thinking": true,
-      "description": "大显存 Colab Pro 实例首选，综合推理与创作水平媲美顶级闭源大模型。"
-    },
-    {
-      "id": "qwen3:4b",
-      "name": "Qwen3 4B (超轻量极速版 · 可与 ComfyUI 同开)",
-      "tag": "qwen3:4b",
-      "size_gb": 2.6,
-      "vram_recommend": "仅占 ~3.2GB 显存 · 双开无压力",
-      "vision": false,
-      "thinking": true,
-      "description": "显存占用极低，即使在 T4 上与 ComfyUI 同时运行也游刃有余。"
-    },
-    {
-      "id": "qwen2.5vl:7b",
-      "name": "Qwen2.5-VL 7B (多模态视觉看图 & 反推提示词)",
-      "tag": "qwen2.5vl:7b",
-      "size_gb": 6.0,
-      "vram_recommend": "T4 / L4 / A100 推荐 · 支持上传图片",
+      "id": "qwen4-35b-a3b-unbound-q8_0",
+      "name": "Qwen4-35B-A3B-Unbound Q8_0 (2分片 + 视觉 mmproj · 128K)",
+      "tag": "gguf:qwen4-35b-a3b-unbound-q8_0",
+      "engine": "llamacpp",
+      "alias": "qwen4-35b-a3b-unbound-q8_0",
+      "shard_urls": [
+        "https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/resolve/main/Q8_0/Qwen4-35B-A3B-Unbound-Q8_0-00001-of-00002.gguf",
+        "https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/resolve/main/Q8_0/Qwen4-35B-A3B-Unbound-Q8_0-00002-of-00002.gguf"
+      ],
+      "mmproj_url": "https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/resolve/main/mmproj-Q8_0.gguf",
+      "ctx_size": 131072,
+      "kv_cache_type": "q8_0",
+      "flash_attn": true,
+      "n_gpu_layers": 99,
+      "size_gb": 56.45,
+      "vram_recommend": "A100 80GB 推荐 · llama.cpp 原地零拷贝 · 128K 长上下文",
       "vision": true,
-      "thinking": false,
-      "description": "支持上传任意参考图进行看图问答、OCR 提取，或精准反推 Flux / SDXL 画面构图与光影提示词。"
-    },
-    {
-      "id": "qwen2.5:7b",
-      "name": "Qwen2.5 7B Instruct (经典稳定对话版)",
-      "tag": "qwen2.5:7b",
-      "size_gb": 4.7,
-      "vram_recommend": "全显卡流畅",
-      "vision": false,
-      "thinking": false,
-      "description": "生态最成熟的 Qwen2.5 7B 指令微调版本，响应极快。"
-    },
-    {
-      "id": "qwen2.5-coder:7b",
-      "name": "Qwen2.5-Coder 7B (代码与自定义节点开发)",
-      "tag": "qwen2.5-coder:7b",
-      "size_gb": 4.7,
-      "vram_recommend": "全显卡流畅",
-      "vision": false,
-      "thinking": false,
-      "description": "专为编写 Python 脚本、调试 ComfyUI Custom Nodes 与前端代码优化的编程模型。"
-    },
-    {
-      "id": "qwq:32b",
-      "name": "QwQ 32B (深度强化学习推理模型)",
-      "tag": "qwq:32b",
-      "size_gb": 20.0,
-      "vram_recommend": "A100 (40GB / 80GB) 推荐",
-      "vision": false,
       "thinking": true,
-      "description": "专注数学、复杂架构推理与深度思考的 Qwen 推理模型。"
+      "description": "nokeepai 无限制精调版 Qwen4-35B-A3B MoE (Q8_0 主权重与 PLE 双分片 + Q8_0 多模态视觉模块，共 56.45 GB)，支持高清看图反推、无限制创作与 128K 上下文。"
     }
   ],
   "roles": [
@@ -89,13 +30,13 @@
     },
     {
       "id": "comfy_flux_prompt",
-      "name": "🎨 Flux / SDXL 绘画提示词大师",
-      "system_prompt": "你是一位顶级的 AI 绘画提示词（Prompt）艺术总监，精通 Flux.1 与 SDXL 视觉美学。当用户输入简短的中文画面想法时，请将其扩写为极具画面感、包含主体细节、服装材质、光影氛围、镜头焦段与艺术风格的英文自然语言 Prompt。请在回复末尾单独用一个代码块仅输出最终纯英文 Prompt，方便用户一键发送到生图台。"
+      "name": "🎨 Flux / 视频绘画提示词大师",
+      "system_prompt": "你是一位顶级的 AI 视觉与视频提示词（Prompt）艺术总监，精通 Flux、SDXL 与 MiniMax H3 图生视频美学。当用户输入简短的中文画面或运镜想法时，请将其扩写为极具画面感、包含主体细节、材质光影、镜头运动与环境音效的英文自然语言 Prompt。请在回复末尾单独用一个代码块仅输出最终纯英文 Prompt，方便用户一键发送到生图台。"
     },
     {
       "id": "vision_reverse",
       "name": "🔍 多模态看图反推 Prompt 专家",
-      "system_prompt": "你是一位图像视觉分析与反推提示词专家。请仔细观察用户上传的图片，详细拆解其主体特征、构图视角、色彩光影与艺术风格，并在回复最后用单独的代码块输出一段可直接用于 Flux / ComfyUI 复刻该画风与构图的高质量英文 Prompt。"
+      "system_prompt": "你是一位图像视觉分析与反推提示词专家。请仔细观察用户上传的图片，详细拆解其主体特征、构图视角、色彩光影与艺术风格，并在回复最后用单独的代码块输出一段可直接用于 ComfyUI 复刻该画风与构图的高质量英文 Prompt。"
     },
     {
       "id": "custom_finetune",

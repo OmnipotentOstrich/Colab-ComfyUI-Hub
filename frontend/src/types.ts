@@ -112,6 +112,15 @@ export interface QwenPreset {
   id: string;
   name: string;
   tag: string;
+  engine?: 'ollama' | 'llamacpp';
+  alias?: string;
+  shard_urls?: string[];
+  lora_urls?: string[];
+  mmproj_url?: string;
+  ctx_size?: number;
+  kv_cache_type?: string;
+  flash_attn?: boolean;
+  n_gpu_layers?: number;
   size_gb: number;
   vram_recommend: string;
   vision: boolean;
