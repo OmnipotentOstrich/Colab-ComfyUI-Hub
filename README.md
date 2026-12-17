@@ -41,7 +41,7 @@
 
 1. 直接点击上方 **[Open in Colab](https://colab.research.google.com/github/OmnipotentOstrich/Colab-ComfyUI-Hub/blob/main/Colab_ComfyUI_Hub.ipynb)** 徽章（或将 [`Colab_ComfyUI_Hub.ipynb`](./Colab_ComfyUI_Hub.ipynb) 上传到 Google Colab 打开）。
 2. 确认 Colab 顶部菜单「代码执行程序 -> 更改运行时类型」已开启 **GPU 硬件加速器**（T4 / L4 / A100），直接点击单元格左侧 **▶ 运行**（`REPO_URL` 已默认绑定本仓库，免手动填写）。
-3. 点击输出面板的 **Colab 官方原生秒开链接** 或 **Cloudflare HTTPS 公网链接**，输入卡片上显示的 **8 位安全访问口令 (PIN)** 即可开始使用！
+3. 点击输出面板的 **Colab 官方原生秒开链接** 或 **Gradio 国内直通 (`*.gradio.live`) / Cloudflare 公网链接**，输入卡片上显示的 **8 位安全访问口令 (PIN)** 即可开始使用！
 
 ### 升级与数据保护
 

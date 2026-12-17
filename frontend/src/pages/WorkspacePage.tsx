@@ -75,7 +75,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   };
 
   const handleStartComfyTunnel = async (
-    provider: 'auto' | 'localhost_run' = 'auto',
+    provider: 'auto' | 'gradio' | 'cloudflare' | 'localhost_run' = 'auto',
     forceRestart = false
   ) => {
     setBusy(true);
@@ -152,15 +152,25 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
           <button
             type="button"
             disabled={busy || tunnels?.comfy?.status === 'starting'}
-            onClick={() => handleStartComfyTunnel('auto', false)}
+            onClick={() => handleStartComfyTunnel('gradio', true)}
             className="studio-btn-primary"
           >
             <Globe className="w-4 h-4" />
             <span>
               {tunnels?.comfy?.status === 'starting'
-                ? '正在申请 Cloudflare 穿透域名...'
-                : '开启画布公网隧道 (Cloudflare)'}
+                ? '正在申请公网穿透域名...'
+                : '开启国内直通隧道 (gradio.live · 推荐)'}
             </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || tunnels?.comfy?.status === 'starting'}
+            onClick={() => handleStartComfyTunnel('cloudflare', true)}
+            className="studio-btn-secondary"
+          >
+            <Globe className="w-4 h-4 text-indigo-400" />
+            <span>Cloudflare 线路</span>
           </button>
 
           <button
@@ -170,7 +180,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
             className="studio-btn-secondary"
           >
             <Globe className="w-4 h-4 text-amber-400" />
-            <span>使用 SSH 备选线路开启</span>
+            <span>SSH 备选线路</span>
           </button>
 
           {colabUrl && (
@@ -220,7 +230,13 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
                       : 'text-zinc-400 hover:text-white'
                   }`}
                 >
-                  公网隧道 ({tunnels?.comfy?.provider === 'localhost_run' ? 'SSH' : 'CF'})
+                  公网隧道 (
+                  {tunnels?.comfy?.provider === 'gradio'
+                    ? 'Gradio'
+                    : tunnels?.comfy?.provider === 'localhost_run'
+                    ? 'SSH'
+                    : 'CF'}
+                  )
                 </button>
               ) : (
                 <button
@@ -246,15 +262,39 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
               >
                 换新域名
               </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handleStartComfyTunnel('localhost_run', true)}
-                className="text-[11px] text-amber-300 hover:text-amber-200 underline"
-                title="切换为 SSH (localhost.run) 穿透线路"
-              >
-                切SSH线路
-              </button>
+              {tunnels?.comfy?.provider !== 'gradio' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleStartComfyTunnel('gradio', true)}
+                  className="text-[11px] text-emerald-300 hover:text-emerald-200 underline"
+                  title="切换为国内免改规则即可直连的 *.gradio.live 穿透线路"
+                >
+                  切国内直通
+                </button>
+              )}
+              {tunnels?.comfy?.provider !== 'cloudflare' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleStartComfyTunnel('cloudflare', true)}
+                  className="text-[11px] text-sky-300 hover:text-sky-200 underline"
+                  title="切换为 Cloudflare (*.trycloudflare.com) 穿透线路"
+                >
+                  切CF线路
+                </button>
+              )}
+              {tunnels?.comfy?.provider !== 'localhost_run' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleStartComfyTunnel('localhost_run', true)}
+                  className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                  title="切换为 SSH (localhost.run) 穿透线路"
+                >
+                  切SSH线路
+                </button>
+              )}
             </>
           )}
         </div>

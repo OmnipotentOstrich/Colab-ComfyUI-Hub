@@ -77,7 +77,7 @@ class ComfyStartRequest(BaseModel):
 
 class TunnelActionRequest(BaseModel):
     name: str  # hub | comfy | qwen
-    provider: str = "auto"  # auto | cloudflare | localhost_run
+    provider: str = "auto"  # auto | gradio | cloudflare | localhost_run
     force_restart: bool = False
 
 

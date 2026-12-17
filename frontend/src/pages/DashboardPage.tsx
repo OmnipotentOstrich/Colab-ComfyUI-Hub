@@ -153,7 +153,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const handleTunnelAction = async (
     name: 'hub' | 'comfy',
     action: 'start' | 'stop',
-    provider: 'auto' | 'cloudflare' | 'localhost_run' = 'auto',
+    provider: 'auto' | 'gradio' | 'cloudflare' | 'localhost_run' = 'auto',
     forceRestart = false
   ) => {
     setBusy(true);
@@ -380,7 +380,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           </div>
         </div>
 
-        {/* Card 2: Dual Cloudflare Tunnels */}
+        {/* Card 2: Multi-Line Public Tunnels */}
         <div className="lg:col-span-5 studio-card p-5 flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-2.5 mb-4">
@@ -388,8 +388,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <Globe className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-base font-semibold text-white">双 Cloudflare 独立穿透隧道</h2>
-                <p className="text-xs text-zinc-400">画布公网入口单独验证管理台 PIN，关闭口令时自动断开</p>
+                <h2 className="text-base font-semibold text-white">多线路独立公网穿透隧道</h2>
+                <p className="text-xs text-zinc-400">支持 Gradio 国内直通 / Cloudflare / SSH，画布入口独立验证 PIN</p>
               </div>
             </div>
 
@@ -430,19 +430,45 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     </div>
 
                     {info?.status === 'running' || info?.status === 'starting' ? (
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
-                          {info.provider === 'localhost_run' ? 'SSH 线路' : 'Cloudflare'}
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300">
+                          {info.provider === 'gradio'
+                            ? 'Gradio 国内直通'
+                            : info.provider === 'localhost_run'
+                            ? 'SSH 线路'
+                            : 'Cloudflare'}
                         </span>
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => handleTunnelAction(key, 'start', 'auto', true)}
                           className="text-[11px] text-indigo-300 hover:text-indigo-200"
-                          title="若当前随机域名打不开或被网络阻断，一键重新分配新穿透域名"
+                          title="在当前线路重新分配一个新的随机公网域名"
                         >
                           换新链接
                         </button>
+                        {info.provider !== 'gradio' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleTunnelAction(key, 'start', 'gradio', true)}
+                            className="text-[11px] text-emerald-300 hover:text-emerald-200 font-medium"
+                            title="切换为国内网络免改分流规则即可直连的 *.gradio.live 线路"
+                          >
+                            切国内直通
+                          </button>
+                        )}
+                        {info.provider !== 'cloudflare' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleTunnelAction(key, 'start', 'cloudflare', true)}
+                            className="text-[11px] text-sky-300 hover:text-sky-200"
+                            title="切换为 Cloudflare (*.trycloudflare.com) 穿透线路"
+                          >
+                            切CF
+                          </button>
+                        )}
                         {info.provider !== 'localhost_run' && (
                           <button
                             type="button"
@@ -468,10 +494,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => handleTunnelAction(key, 'start', 'auto')}
-                          className="text-[11px] text-indigo-400 hover:text-indigo-300 font-medium"
+                          onClick={() => handleTunnelAction(key, 'start', 'gradio')}
+                          className="text-[11px] text-emerald-400 hover:text-emerald-300 font-medium"
+                          title="优先使用国内直通 *.gradio.live 域名"
                         >
-                          智能穿透
+                          国内直通
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleTunnelAction(key, 'start', 'cloudflare')}
+                          className="text-[11px] text-indigo-400 hover:text-indigo-300"
+                        >
+                          CF线路
                         </button>
                         <button
                           type="button"
@@ -519,7 +554,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       {info?.error ? (
                         <span className="text-amber-300/80">{info.error}</span>
                       ) : info?.status === 'starting' ? (
-                        '正在向 Cloudflare 边缘节点申请 HTTPS 域名...'
+                        `正在向 ${
+                          info.provider === 'gradio'
+                            ? 'Gradio 国内直通'
+                            : info.provider === 'localhost_run'
+                            ? 'localhost.run SSH'
+                            : 'Cloudflare'
+                        } 节点申请 HTTPS 域名...`
                       ) : (
                         `本地直连: ${localFallback || ''}`
                       )}

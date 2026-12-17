@@ -1,15 +1,17 @@
 import collections
+import hashlib
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from backend.core.auth import auth_manager
 from backend.core.config import (
@@ -20,8 +22,18 @@ from backend.core.config import (
     STATUS_FILE_PATH,
 )
 
+GRADIO_API_SERVER = "https://api.gradio.app/v3/tunnel-request"
+GRADIO_FRPC_VERSION = "0.3"
+GRADIO_FRPC_CHECKSUMS: Dict[str, str] = {
+    "frpc_windows_amd64.exe": "14bc0ea470be5d67d79a07412bd21de8a0a179c6ac1116d7764f68e942dc9ceb",
+    "frpc_linux_amd64": "c791d1f047b41ff5885772fc4bf20b797c6059bbd82abb9e31de15e55d6a57c4",
+    "frpc_linux_arm64": "823ced25104de6dc3c9f4798dbb43f20e681207279e6ab89c40e2176ccbf70cd",
+    "frpc_darwin_amd64": "930f8face3365810ce16689da81b7d1941fda4466225a7bbcbced9a2916a6e15",
+    "frpc_darwin_arm64": "dfac50c690aca459ed5158fad8bfbe99f9282baf4166cf7c410a6673fbc1f327",
+}
+
 PUBLIC_TUNNEL_URL_REGEX = re.compile(
-    r"https://[a-zA-Z0-9-]+\.(?:trycloudflare\.com|lhr\.life|lhr\.rocks|lhrtunnel\.link)"
+    r"https://[a-zA-Z0-9.-]+\.(?:gradio\.live|trycloudflare\.com|lhr\.life|lhr\.rocks|lhrtunnel\.link)"
 )
 
 
@@ -30,7 +42,7 @@ class TunnelProcess:
         self.name = name
         self.local_port = local_port
         self.colab_proxy_url: Optional[str] = os.environ.get(colab_proxy_env, "").strip() or None
-        self.provider: str = "cloudflare"  # cloudflare | localhost_run | external
+        self.provider: str = "cloudflare"  # gradio | cloudflare | localhost_run | external
         self.process: Optional[subprocess.Popen] = None
         self.public_url: Optional[str] = None
         self.status: str = "stopped"  # stopped | starting | running | error
@@ -40,12 +52,15 @@ class TunnelProcess:
         self._generation: int = 0
         self._edge_registered: bool = False
         self._desired_running: bool = False
+        self._preparing: bool = False
+        self._preferred_provider: str = "auto"
         self._heal_attempts: int = 0
         self._lock = threading.RLock()
 
     def to_dict(self) -> Dict[str, Any]:
         with self._lock:
-            alive = self.process is not None and self.process.poll() is None
+            proc_alive = self.process is not None and self.process.poll() is None
+            alive = self._preparing or proc_alive
             if self.status in ("starting", "running") and not alive and not self._has_external_override():
                 if not self.public_url:
                     self.status = "error" if self.error else "stopped"
@@ -61,7 +76,7 @@ class TunnelProcess:
                 "colab_proxy_url": self.colab_proxy_url,
                 "error": self.error,
                 "started_at": self.started_at,
-                "pid": self.process.pid if alive and self.process else None,
+                "pid": self.process.pid if proc_alive and self.process else None,
                 "recent_logs": list(self.recent_logs)[-6:],
             }
 
@@ -70,9 +85,10 @@ class TunnelProcess:
 
 
 class DualTunnelManager:
-    """Manages two independent HTTPS tunnels (:8000 Hub & :8188 ComfyUI) with HTTP/2 IPv4 optimization & SSH fallback."""
+    """Manages independent HTTPS tunnels (:8000 Hub, :8188 ComfyUI gateway, :8001 Qwen API) across Gradio FRP, Cloudflare HTTP/2, and SSH."""
 
     def __init__(self) -> None:
+        self._install_lock = threading.Lock()
         self.tunnels: Dict[str, TunnelProcess] = {
             "hub": TunnelProcess("hub", HUB_PORT, "HUB_COLAB_PROXY_URL"),
             # Populated only after the authenticated loopback proxy is listening.
@@ -85,6 +101,106 @@ class DualTunnelManager:
             self.tunnels["hub"].public_url = ext_url
             self.tunnels["hub"].status = "running"
             self.tunnels["hub"].started_at = time.time()
+
+    @staticmethod
+    def _resolve_auto_provider() -> str:
+        explicit = os.environ.get("HUB_TUNNEL_PROVIDER", "").strip().lower()
+        if explicit in ("gradio", "cloudflare", "localhost_run"):
+            return explicit
+        if os.environ.get("HUB_SUPERVISED") == "1":
+            return "gradio"
+        return "cloudflare"
+
+    @staticmethod
+    def _verify_sha256(path: Path, expected_sha: Optional[str]) -> bool:
+        if not path.exists() or path.stat().st_size < 1_000_000:
+            return False
+        if not expected_sha:
+            return True
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest().lower() == expected_sha.lower()
+
+    def find_or_install_frpc(self) -> Optional[str]:
+        with self._install_lock:
+            sys_name = platform.system().lower()
+            raw_machine = platform.machine().lower()
+            if "aarch64" in raw_machine or "arm64" in raw_machine:
+                arch = "arm64"
+            elif "x86_64" in raw_machine or "amd64" in raw_machine:
+                arch = "amd64"
+            else:
+                arch = raw_machine
+
+            ext = ".exe" if os.name == "nt" else ""
+            remote_name = f"frpc_{sys_name}_{arch}{ext}"
+            expected_sha = GRADIO_FRPC_CHECKSUMS.get(remote_name)
+
+            bin_dir = RUNTIME_STATE_DIR / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            local_target = bin_dir / f"frpc_{sys_name}_{arch}_v{GRADIO_FRPC_VERSION}{ext}"
+            candidates = [
+                Path("/usr/local/bin/frpc_gradio"),
+                local_target,
+                Path.home()
+                / ".cache"
+                / "huggingface"
+                / "gradio"
+                / "frpc"
+                / f"frpc_{sys_name}_{arch}_v{GRADIO_FRPC_VERSION}{ext}",
+            ]
+            for cand in candidates:
+                try:
+                    if self._verify_sha256(cand, expected_sha):
+                        if os.name != "nt":
+                            cand.chmod(0o755)
+                        return str(cand)
+                except Exception:
+                    continue
+
+            if not expected_sha:
+                return None
+
+            url = f"https://cdn-media.huggingface.co/frpc-gradio-{GRADIO_FRPC_VERSION}/{remote_name}"
+            tmp_target = bin_dir / f"{local_target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "gradio/5.0 ColabComfyHub/1.0"}
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp, tmp_target.open("wb") as out:
+                    shutil.copyfileobj(resp, out)
+                if not self._verify_sha256(tmp_target, expected_sha):
+                    tmp_target.unlink(missing_ok=True)
+                    raise RuntimeError("frpc SHA256 校验未通过")
+                if os.name != "nt":
+                    tmp_target.chmod(0o755)
+                tmp_target.replace(local_target)
+                return str(local_target)
+            except Exception as exc:
+                tmp_target.unlink(missing_ok=True)
+                self.tunnels["hub"].recent_logs.append(f"[frpc-install] 自动下载 frpc 失败: {exc}")
+                return None
+
+    def _fetch_gradio_tunnel_server(self, tunnel_name: str) -> Tuple[str, int, Optional[str]]:
+        req = urllib.request.Request(
+            GRADIO_API_SERVER,
+            headers={"User-Agent": "gradio/5.0 ColabComfyHub/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        payload = raw[0] if isinstance(raw, list) and raw else raw
+        remote_host = str(payload["host"]).strip()
+        remote_port = int(payload["port"])
+        root_ca = payload.get("root_ca")
+        cert_file: Optional[str] = None
+        if root_ca:
+            RUNTIME_STATE_DIR.mkdir(parents=True, exist_ok=True)
+            cert_path = RUNTIME_STATE_DIR / f"gradio_ca_{tunnel_name}.pem"
+            cert_path.write_text(str(root_ca), encoding="utf-8")
+            cert_file = str(cert_path)
+        return remote_host, remote_port, cert_file
 
     def find_or_install_cloudflared(self) -> Optional[str]:
         for candidate in [shutil.which("cloudflared"), "/usr/local/bin/cloudflared"]:
@@ -138,7 +254,8 @@ class DualTunnelManager:
 
     def start_tunnel(self, name: str, provider: str = "auto", force_restart: bool = False) -> Dict[str, Any]:
         """
-        provider: 'auto' (Cloudflare HTTP/2 IPv4 first, auto-fallback to localhost.run SSH after 14s or on 429 error)
+        provider: 'auto' (Colab defaults to China-accessible 'gradio' *.gradio.live with auto-fallback to Cloudflare -> SSH)
+                  | 'gradio'
                   | 'cloudflare'
                   | 'localhost_run'
         """
@@ -151,30 +268,45 @@ class DualTunnelManager:
                 self.require_comfy_gateway()
             if (
                 not force_restart
-                and tunnel.process is not None
-                and tunnel.process.poll() is None
+                and (tunnel._preparing or (tunnel.process is not None and tunnel.process.poll() is None))
                 and tunnel.status in ("starting", "running")
             ):
                 if provider == "auto" or provider == tunnel.provider:
                     return tunnel.to_dict()
             self._terminate_proc(tunnel.process)
+            tunnel.process = None
 
+            if provider in ("gradio", "cloudflare", "localhost_run"):
+                tunnel._preferred_provider = provider
+                effective_provider = provider
+            elif force_restart and tunnel._preferred_provider in ("gradio", "cloudflare", "localhost_run"):
+                effective_provider = tunnel._preferred_provider
+            else:
+                effective_provider = self._resolve_auto_provider()
+
+            allow_fallback = provider == "auto"
             tunnel._generation += 1
             gen = tunnel._generation
             tunnel._desired_running = True
+            tunnel._preparing = False
             tunnel._edge_registered = False
             tunnel.recent_logs.clear()
             tunnel.public_url = None
             tunnel.error = None
             tunnel.started_at = time.time()
 
-            if provider in ("auto", "cloudflare"):
+            if effective_provider == "gradio":
+                self._spawn_gradio(tunnel, gen, allow_fallback=allow_fallback)
+                self._persist_status()
+                return tunnel.to_dict()
+
+            if effective_provider == "cloudflare":
                 cf_bin = self.find_or_install_cloudflared()
                 if cf_bin:
-                    self._spawn_cloudflare(tunnel, cf_bin, gen, allow_fallback=(provider == "auto"))
+                    self._spawn_cloudflare(tunnel, cf_bin, gen, allow_fallback=allow_fallback)
                     self._persist_status()
                     return tunnel.to_dict()
-                elif provider == "cloudflare":
+                elif not allow_fallback:
                     tunnel.status = "error"
                     tunnel.error = "未检测到 cloudflared 可执行文件"
                     self._persist_status()
@@ -186,10 +318,122 @@ class DualTunnelManager:
                 self._spawn_localhost_run(tunnel, ssh_bin, gen)
             else:
                 tunnel.status = "error"
-                tunnel.error = "未检测到 cloudflared 或 ssh 客户端（本地调试请直接访问 http://127.0.0.1）"
+                tunnel.error = "未检测到可用的穿透客户端（本地调试请直接访问 http://127.0.0.1）"
 
             self._persist_status()
             return tunnel.to_dict()
+
+    def _spawn_gradio(self, tunnel: TunnelProcess, gen: int, allow_fallback: bool) -> None:
+        tunnel.provider = "gradio"
+        tunnel.status = "starting"
+        tunnel._preparing = True
+
+        def _gradio_worker() -> None:
+            proc: Optional[subprocess.Popen] = None
+            try:
+                frpc_bin = self.find_or_install_frpc()
+                if not frpc_bin:
+                    raise RuntimeError("未能准备 Gradio frpc 客户端")
+                remote_host, remote_port, cert_file = self._fetch_gradio_tunnel_server(tunnel.name)
+                share_token = secrets.token_urlsafe(32)
+                cmd: List[str] = [
+                    frpc_bin,
+                    "http",
+                    "-n",
+                    share_token,
+                    "-l",
+                    str(tunnel.local_port),
+                    "-i",
+                    "127.0.0.1",
+                    "--uc",
+                    "--sd",
+                    "random",
+                    "--ue",
+                    "--server_addr",
+                    f"{remote_host}:{remote_port}",
+                    "--disable_log_color",
+                ]
+                if cert_file:
+                    cmd.extend(["--tls_enable", "--tls_trusted_ca_file", cert_file])
+
+                with tunnel._lock:
+                    if tunnel._generation != gen or not tunnel._desired_running or tunnel.status == "stopped":
+                        tunnel._preparing = False
+                        return
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        start_new_session=(os.name != "nt"),
+                    )
+                    tunnel.process = proc
+                    tunnel._preparing = False
+            except Exception as exc:
+                with tunnel._lock:
+                    if tunnel._generation != gen:
+                        return
+                    tunnel._preparing = False
+                    tunnel.recent_logs.append(f"[gradio-error] {exc}")
+                    if allow_fallback:
+                        cf_bin = self.find_or_install_cloudflared()
+                        if cf_bin:
+                            tunnel.recent_logs.append(
+                                f"[auto-fallback] Gradio 直通初始化失败 ({exc})，自动切换至 Cloudflare 隧道..."
+                            )
+                            self._spawn_cloudflare(tunnel, cf_bin, gen, allow_fallback=True)
+                            self._persist_status()
+                            return
+                        ssh_bin = shutil.which("ssh")
+                        if ssh_bin and os.name != "nt":
+                            tunnel.recent_logs.append(
+                                f"[auto-fallback] Gradio 直通初始化失败 ({exc})，自动切换至 SSH 隧道..."
+                            )
+                            self._spawn_localhost_run(tunnel, ssh_bin, gen)
+                            self._persist_status()
+                            return
+                    tunnel.status = "error"
+                    tunnel.error = f"Gradio 国内直通隧道启动失败: {exc}"
+                self._persist_status()
+                return
+
+            if allow_fallback and proc is not None:
+                threading.Thread(
+                    target=self._gradio_fallback_watchdog,
+                    args=(tunnel, proc, gen),
+                    daemon=True,
+                ).start()
+            if proc is not None:
+                self._watch_tunnel_output(tunnel, proc, gen, allow_fallback)
+
+        threading.Thread(target=_gradio_worker, daemon=True).start()
+
+    def _gradio_fallback_watchdog(self, tunnel: TunnelProcess, gradio_proc: subprocess.Popen, gen: int) -> None:
+        """If Gradio FRP fails to yield a *.gradio.live URL within 18s, auto-fallback to Cloudflare / SSH."""
+        time.sleep(18.0)
+        if os.name == "nt":
+            return
+        with tunnel._lock:
+            if (
+                tunnel._generation != gen
+                or tunnel.provider != "gradio"
+                or tunnel.public_url
+                or tunnel.status == "stopped"
+            ):
+                return
+            tunnel.recent_logs.append("[auto-fallback] Gradio 隧道未在 18s 内就绪，自动切换至备选穿透线路...")
+            self._terminate_proc(gradio_proc)
+            cf_bin = self.find_or_install_cloudflared()
+            if cf_bin:
+                self._spawn_cloudflare(tunnel, cf_bin, gen, allow_fallback=True)
+            else:
+                ssh_bin = shutil.which("ssh")
+                if ssh_bin:
+                    self._spawn_localhost_run(tunnel, ssh_bin, gen)
+        self._persist_status()
 
     def _spawn_cloudflare(self, tunnel: TunnelProcess, binary: str, gen: int, allow_fallback: bool) -> None:
         tunnel.provider = "cloudflare"
@@ -336,7 +580,12 @@ class DualTunnelManager:
                     low = line.lower()
                     if "429 too many requests" in low or "unmarshal quick tunnel" in low or "error code: 1015" in low:
                         hit_rate_limit = True
-                    if "failed to dial to edge" in low or "unable to establish connection" in low or "dial tcp" in low and "i/o timeout" in low:
+                    if (
+                        "failed to dial to edge" in low
+                        or "unable to establish connection" in low
+                        or "login to server failed" in low
+                        or ("dial tcp" in low and "i/o timeout" in low)
+                    ):
                         edge_dial_failed = True
 
                     if "registered tunnel connection" in low or ("connection" in low and "registered" in low and "unregistered" not in low):
@@ -377,35 +626,59 @@ class DualTunnelManager:
             with tunnel._lock:
                 if tunnel._generation == gen and tunnel.process is proc:
                     ssh_bin = shutil.which("ssh")
-                    if allow_fallback and not had_active_url and ssh_bin and os.name != "nt":
-                        reason = "Cloudflare 共享 IP 触发限流 (429)" if hit_rate_limit else f"cloudflared 退出 (code={rc})"
-                        tunnel.recent_logs.append(f"[auto-fallback] {reason}，正在自动切换至 localhost.run SSH 隧道...")
-                        self._spawn_localhost_run(tunnel, ssh_bin, gen)
-                        switched = True
-                    elif had_active_url and tunnel._desired_running and os.name != "nt":
-                        uptime = time.time() - (tunnel.started_at or time.time())
-                        if uptime > 45.0:
-                            tunnel._heal_attempts = 0
-                        if tunnel._heal_attempts < 6:
-                            tunnel._heal_attempts += 1
-                            tunnel.status = "starting"
-                            tunnel.public_url = None
-                            tunnel.error = "检测到公网隧道连接中断，正在自动重连并分配新域名..."
-                            tunnel.recent_logs.append(f"[auto-heal] 隧道异常断开 (code={rc})，2s 后自动重连 (#{tunnel._heal_attempts})...")
-                            should_auto_heal = True
+                    if allow_fallback and not had_active_url and os.name != "nt":
+                        if tunnel.provider == "gradio":
+                            cf_bin = self.find_or_install_cloudflared()
+                            if cf_bin:
+                                tunnel.recent_logs.append(
+                                    f"[auto-fallback] Gradio 进程退出 (code={rc})，自动切换至 Cloudflare 隧道..."
+                                )
+                                self._spawn_cloudflare(tunnel, cf_bin, gen, allow_fallback=True)
+                                switched = True
+                            elif ssh_bin:
+                                tunnel.recent_logs.append(
+                                    f"[auto-fallback] Gradio 进程退出 (code={rc})，自动切换至 SSH 隧道..."
+                                )
+                                self._spawn_localhost_run(tunnel, ssh_bin, gen)
+                                switched = True
+                        elif ssh_bin:
+                            reason = (
+                                "Cloudflare 共享 IP 触发限流 (429)"
+                                if hit_rate_limit
+                                else f"cloudflared 退出 (code={rc})"
+                            )
+                            tunnel.recent_logs.append(
+                                f"[auto-fallback] {reason}，正在自动切换至 localhost.run SSH 隧道..."
+                            )
+                            self._spawn_localhost_run(tunnel, ssh_bin, gen)
+                            switched = True
+                    if not switched:
+                        if had_active_url and tunnel._desired_running and os.name != "nt":
+                            uptime = time.time() - (tunnel.started_at or time.time())
+                            if uptime > 45.0:
+                                tunnel._heal_attempts = 0
+                            if tunnel._heal_attempts < 6:
+                                tunnel._heal_attempts += 1
+                                tunnel.status = "starting"
+                                tunnel.public_url = None
+                                tunnel.error = "检测到公网隧道连接中断，正在自动重连并分配新域名..."
+                                tunnel.recent_logs.append(
+                                    f"[auto-heal] 隧道异常断开 (code={rc})，2s 后自动重连 (#{tunnel._heal_attempts})..."
+                                )
+                                should_auto_heal = True
+                            else:
+                                tunnel.status = "error"
+                                tunnel.public_url = None
+                                tunnel.error = f"公网隧道多次重连失败 (code={rc})，请点击「换新链接」或切换其他穿透线路"
                         else:
-                            tunnel.status = "error"
+                            if tunnel.status != "stopped":
+                                tunnel.status = "stopped" if rc == 0 else "error"
+                                if hit_rate_limit:
+                                    tunnel.error = "Cloudflare 免费隧道在该 Colab 节点触发 429 限流，建议点击「切国内直通 (Gradio)」或使用 Colab 原生直连"
+                                elif rc not in (0, None) and not tunnel.error:
+                                    last_hint = tunnel.recent_logs[-1] if tunnel.recent_logs else ""
+                                    tunnel.error = f"隧道进程退出 (code={rc}) {last_hint[:120]}"
                             tunnel.public_url = None
-                            tunnel.error = f"公网隧道多次重连失败 (code={rc})，请点击「换新链接」或改用 SSH / Colab 直连通道"
-                    else:
-                        if tunnel.status != "stopped":
-                            tunnel.status = "stopped" if rc == 0 else "error"
-                            if hit_rate_limit:
-                                tunnel.error = "Cloudflare 免费隧道在该 Colab 节点触发 429 限流，已可改用 Colab 原生代理或 SSH 备选隧道"
-                            elif rc not in (0, None) and not tunnel.error:
-                                last_hint = tunnel.recent_logs[-1] if tunnel.recent_logs else ""
-                                tunnel.error = f"隧道进程退出 (code={rc}) {last_hint[:120]}"
-                        tunnel.public_url = None
             self._persist_status()
             if should_auto_heal:
                 def _heal() -> None:
@@ -413,7 +686,8 @@ class DualTunnelManager:
                         with tunnel._lock:
                             if not tunnel._desired_running or tunnel._generation != gen:
                                 return
-                        self.start_tunnel(tunnel.name, provider="auto", force_restart=True)
+                            heal_prov = tunnel._preferred_provider or "auto"
+                        self.start_tunnel(tunnel.name, provider=heal_prov, force_restart=True)
                     except Exception:
                         pass
 
@@ -426,6 +700,7 @@ class DualTunnelManager:
         with tunnel._lock:
             tunnel._generation += 1
             tunnel._desired_running = False
+            tunnel._preparing = False
             tunnel._edge_registered = False
             tunnel.status = "stopped"
             tunnel.public_url = None

@@ -377,3 +377,28 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         res = await self.client.get(self.base, headers=self.headers)
         self.assertEqual(res.status, 403)
         self.assertEqual(self.calls, [])
+
+    async def test_gradio_tunnel_provider_and_notebook_syntax(self):
+        import ast
+        import json as _json
+        from backend.core.config import PROJECT_ROOT
+        from backend.core.tunnel import PUBLIC_TUNNEL_URL_REGEX
+
+        m = PUBLIC_TUNNEL_URL_REGEX.search("start proxy success: https://9f8e7d6c5b4a3210.gradio.live")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(0), "https://9f8e7d6c5b4a3210.gradio.live")
+
+        manager = DualTunnelManager()
+        with (
+            patch.object(manager, "_persist_status"),
+            patch.object(manager, "find_or_install_frpc", return_value=None),
+        ):
+            info = manager.start_tunnel("hub", provider="gradio")
+            self.assertEqual(info["provider"], "gradio")
+            self.assertIn(info["status"], ("starting", "error"))
+            manager.stop_tunnel("hub")
+
+        nb = _json.loads((PROJECT_ROOT / "Colab_ComfyUI_Hub.ipynb").read_text(encoding="utf-8"))
+        for cell in nb["cells"]:
+            if cell.get("cell_type") == "code":
+                ast.parse("".join(cell["source"]))

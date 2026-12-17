@@ -706,13 +706,15 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
 
   const handleQwenTunnel = async (
     action: 'start' | 'stop',
-    provider: 'auto' | 'localhost_run' = 'auto'
+    provider: 'auto' | 'gradio' | 'cloudflare' | 'localhost_run' = 'auto'
   ) => {
     setBusy(true);
     try {
       const res = await apiFetch<{ tunnel: TunnelInfo }>(`/api/tunnels/${action}`, {
         method: 'POST',
-        body: JSON.stringify(action === 'start' ? { name: 'qwen', provider } : { name: 'qwen' }),
+        body: JSON.stringify(
+          action === 'start' ? { name: 'qwen', provider, force_restart: true } : { name: 'qwen' }
+        ),
       });
       setTunnel(res.tunnel);
       notify(action === 'start' ? '正在开启独立 Qwen OpenAI API 公网隧道...' : '已关闭 Qwen 公网隧道');
@@ -1936,14 +1938,22 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                     关闭 API 公网隧道
                   </button>
                 ) : (
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleQwenTunnel('start', 'auto')}
+                      onClick={() => handleQwenTunnel('start', 'gradio')}
                       className="studio-btn-primary text-xs py-1.5"
                     >
-                      开启 Cloudflare 公网 API
+                      开启国内直通 API (gradio.live)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleQwenTunnel('start', 'cloudflare')}
+                      className="studio-btn-secondary text-xs py-1.5"
+                    >
+                      Cloudflare 线路
                     </button>
                     <button
                       type="button"
@@ -1951,7 +1961,7 @@ export const QwenChatPage: React.FC<QwenChatPageProps> = ({
                       onClick={() => handleQwenTunnel('start', 'localhost_run')}
                       className="studio-btn-secondary text-xs py-1.5"
                     >
-                      开启 SSH 备选隧道
+                      SSH 备选线路
                     </button>
                   </div>
                 )}
