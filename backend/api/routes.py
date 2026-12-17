@@ -107,6 +107,8 @@ class DeleteModelRequest(BaseModel):
 class CopyModelRequest(BaseModel):
     subdir: str
     filename: str
+    source_url: Optional[str] = None
+    allow_gdrive_fallback: bool = False
 
 
 class GitNodeInstallRequest(BaseModel):
@@ -457,8 +459,15 @@ def copy_model_to_gdrive(body: CopyModelRequest) -> Dict[str, Any]:
 @api_router.post("/models/cache-to-local")
 def cache_model_to_local(body: CopyModelRequest) -> Dict[str, Any]:
     try:
-        res = download_manager.cache_gdrive_model_to_local(body.subdir, body.filename)
+        res = download_manager.cache_gdrive_model_to_local(
+            body.subdir,
+            body.filename,
+            source_url=body.source_url,
+            allow_gdrive_fallback=body.allow_gdrive_fallback,
+        )
         return {"ok": True, **res}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

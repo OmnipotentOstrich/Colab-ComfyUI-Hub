@@ -120,6 +120,210 @@ class ModelDownloadManager:
             return cfg_dir / "custom_models.json"
         return COMFY_DIR.parent / ".comfy_hub" / "custom_models.json"
 
+    def _model_sources_path(self) -> Path:
+        if settings_manager.gdrive_available:
+            cfg_dir = settings_manager.gdrive_hub_dir / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            return cfg_dir / "model_sources.json"
+        p = COMFY_DIR.parent / ".comfy_hub"
+        p.mkdir(parents=True, exist_ok=True)
+        return p / "model_sources.json"
+
+    def _load_model_sources(self) -> Dict[str, str]:
+        merged: Dict[str, str] = {}
+        local_p = COMFY_DIR.parent / ".comfy_hub" / "model_sources.json"
+        for cand in [local_p, self._model_sources_path()]:
+            if cand.exists():
+                try:
+                    raw = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        for k, v in raw.items():
+                            if isinstance(k, str) and isinstance(v, str) and v.startswith(("http://", "https://")):
+                                merged[k] = v
+                except Exception:
+                    pass
+        return merged
+
+    def _record_model_source(self, subdir: str, filename: str, url: str) -> None:
+        clean_url = normalize_download_url((url or "").strip())
+        if not clean_url.startswith(("http://", "https://")):
+            return
+        clean_sub = sanitize_model_subdir(subdir)
+        clean_fname = filename.replace("/ (完整模型目录)", "").strip("/")
+        if not clean_fname:
+            return
+        with self._lock:
+            sources = self._load_model_sources()
+            sources[f"{clean_sub}/{clean_fname}"] = clean_url
+            sources[Path(clean_fname).name] = clean_url
+            payload = json.dumps(sources, ensure_ascii=False, indent=2)
+            target = self._model_sources_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(payload, encoding="utf-8")
+
+    def resolve_huggingface_url(self, subdir: str, clean_fname: str, src_path: Path) -> Optional[str]:
+        """
+        Resolve direct HuggingFace download URL for a Google Drive model:
+          1. Persistent model_sources.json (recorded on initial download or manual binding)
+          2. Built-in presets/models.json & user custom_models.json
+          3. HF repo directory config.json (_name_or_path)
+          4. Automatic HuggingFace full-text & repo search verified by exact filename + exact byte size!
+        """
+        base_name = Path(clean_fname).name
+        sources = self._load_model_sources()
+        for key in (f"{subdir}/{clean_fname}", clean_fname, base_name):
+            if key in sources:
+                return sources[key]
+
+        # 2. Check built-in & custom presets
+        presets_cat = self.load_presets().get("models", [])
+        for pm in presets_cat:
+            pm_url = (pm.get("url") or "").strip()
+            pm_fn = (pm.get("filename") or "").strip()
+            if pm_url.startswith(("http://", "https://")) and (
+                pm_fn == clean_fname or pm_fn == base_name or pm_url.split("?")[0].endswith(f"/{base_name}")
+            ):
+                resolved = normalize_download_url(pm_url)
+                self._record_model_source(subdir, clean_fname, resolved)
+                return resolved
+
+        # 3. Directory-based HuggingFace repository model (contains config.json)
+        if src_path.is_dir():
+            cfg_json = src_path / "config.json"
+            candidate_repos: List[str] = []
+            if cfg_json.exists():
+                try:
+                    cdata = json.loads(cfg_json.read_text(encoding="utf-8", errors="ignore"))
+                    nop = str(cdata.get("_name_or_path") or "").strip().strip("/")
+                    if "/" in nop and len(nop.split("/")) == 2 and not nop.startswith("."):
+                        candidate_repos.append(nop)
+                except Exception:
+                    pass
+            if "__" in base_name:
+                parts = base_name.split("__", 1)
+                if len(parts) == 2 and all(parts):
+                    candidate_repos.append(f"{parts[0]}/{parts[1]}")
+
+            try:
+                with httpx.Client(follow_redirects=True, timeout=10.0) as client:
+                    if not candidate_repos:
+                        sr = client.get(
+                            "https://huggingface.co/api/models",
+                            params={"search": base_name, "limit": "5"},
+                            headers=download_headers("https://huggingface.co/api/models"),
+                        )
+                        if sr.status_code == 200:
+                            for item in sr.json():
+                                rid = str(item.get("id") or "")
+                                if rid.split("/")[-1].lower() == base_name.lower():
+                                    candidate_repos.append(rid)
+                    for rid in candidate_repos:
+                        tr_url = f"https://huggingface.co/api/models/{rid}/tree/main"
+                        tr = client.get(tr_url, headers=download_headers(tr_url))
+                        if tr.status_code == 200:
+                            repo_url = f"https://huggingface.co/{rid}"
+                            self._record_model_source(subdir, clean_fname, repo_url)
+                            return repo_url
+            except Exception:
+                return None
+            return None
+
+        # 4. Single weight file: search HuggingFace & verify exact filename + exact byte size
+        try:
+            expected_size = src_path.stat().st_size
+        except OSError:
+            expected_size = 0
+
+        preferred_orgs = {
+            "comfy-org",
+            "kijai",
+            "city96",
+            "black-forest-labs",
+            "qwen",
+            "wan-ai",
+            "minimaxai",
+            "lightricks",
+            "nokeepai",
+            "bartowski",
+            "unsloth",
+        }
+        repo_candidates: List[str] = []
+
+        def _add_repo(rid: str) -> None:
+            if rid and "/" in rid and rid not in repo_candidates:
+                repo_candidates.append(rid)
+
+        try:
+            with httpx.Client(follow_redirects=True, timeout=10.0) as client:
+                ft_url = "https://huggingface.co/api/search/full-text"
+                ft_resp = client.get(
+                    ft_url,
+                    params={"q": base_name, "type": "model", "limit": "10"},
+                    headers=download_headers(ft_url),
+                )
+                if ft_resp.status_code == 200:
+                    hits = ft_resp.json().get("hits") or []
+                    hits_sorted = sorted(
+                        hits,
+                        key=lambda h: (
+                            0 if str(h.get("repoOwner") or "").lower() in preferred_orgs else 1,
+                            -int(h.get("likes") or 0),
+                        ),
+                    )
+                    for h in hits_sorted:
+                        _add_repo(str(h.get("name") or ""))
+
+                ms_url = "https://huggingface.co/api/models"
+                ms_resp = client.get(
+                    ms_url,
+                    params={"search": base_name, "limit": "6"},
+                    headers=download_headers(ms_url),
+                )
+                if ms_resp.status_code == 200 and isinstance(ms_resp.json(), list):
+                    for item in ms_resp.json():
+                        _add_repo(str(item.get("id") or ""))
+
+                # Fallback prefix search (e.g. "minimax_h3" from "minimax_h3_fl2va_pruned...")
+                if len(repo_candidates) < 3:
+                    stem_tokens = re.split(r"[-_.]", Path(base_name).stem)
+                    if len(stem_tokens) >= 2:
+                        prefix_q = "-".join(stem_tokens[:2])
+                        ps_resp = client.get(
+                            ms_url,
+                            params={"search": prefix_q, "limit": "5"},
+                            headers=download_headers(ms_url),
+                        )
+                        if ps_resp.status_code == 200 and isinstance(ps_resp.json(), list):
+                            for item in ps_resp.json():
+                                _add_repo(str(item.get("id") or ""))
+
+                size_fallback_url: Optional[str] = None
+                for rid in repo_candidates[:10]:
+                    tree_url = f"https://huggingface.co/api/models/{rid}/tree/main?recursive=true"
+                    tr = client.get(tree_url, headers=download_headers(tree_url))
+                    if tr.status_code != 200 or not isinstance(tr.json(), list):
+                        continue
+                    for entry in tr.json():
+                        if not isinstance(entry, dict) or entry.get("type") != "file":
+                            continue
+                        epath = str(entry.get("path") or "").lstrip("/")
+                        if Path(epath).name != base_name:
+                            continue
+                        esize = int(entry.get("size") or (entry.get("lfs") or {}).get("size") or 0)
+                        cand_url = f"https://huggingface.co/{rid}/resolve/main/{urllib.parse.quote(epath)}"
+                        if expected_size > 0 and esize == expected_size:
+                            self._record_model_source(subdir, clean_fname, cand_url)
+                            return cand_url
+                        if size_fallback_url is None and expected_size == 0:
+                            size_fallback_url = cand_url
+
+                if size_fallback_url:
+                    self._record_model_source(subdir, clean_fname, size_fallback_url)
+                    return size_fallback_url
+        except Exception:
+            return None
+        return None
+
     def load_presets(self) -> Dict[str, Any]:
         base_path = PRESETS_DIR / "models.json"
         data: Dict[str, Any] = {"categories": [], "models": []}
@@ -448,10 +652,17 @@ class ModelDownloadManager:
         threading.Thread(target=_copy_worker, daemon=True).start()
         return {"subdir": clean_sub, "filename": clean_fname, "gdrive_path": str(dst), "task": task.to_dict()}
 
-    def cache_gdrive_model_to_local(self, subdir: str, filename: str) -> Dict[str, Any]:
+    def cache_gdrive_model_to_local(
+        self,
+        subdir: str,
+        filename: str,
+        source_url: Optional[str] = None,
+        allow_gdrive_fallback: bool = False,
+    ) -> Dict[str, Any]:
         """
-        Pre-warm (sequentially stream in 8MB blocks) a Google Drive model onto Colab's local NVMe SSD
-        (/content/ComfyUI/models/...) so ComfyUI loads it at ~2,000 MB/s instead of FUSE Drive speeds.
+        Pre-warm a Google Drive model onto Colab's local NVMe SSD (/content/ComfyUI/models/...)
+        by downloading it directly from HuggingFace via 16-thread aria2c (~300-500 MB/s) instead of
+        slow Google Drive FUSE reads, atomically replacing the local symlink on completion.
         """
         if not settings_manager.gdrive_available:
             raise RuntimeError("当前未挂载 Google Drive")
@@ -472,7 +683,7 @@ class ModelDownloadManager:
                 t = self._tasks.get(tid)
                 if (
                     t
-                    and t.engine == "高速盘预热"
+                    and t.engine in ("HF极速预热", "高速盘预热")
                     and t.subdir == clean_sub
                     and t.filename == clean_fname
                     and t.status in ("queued", "downloading")
@@ -480,32 +691,173 @@ class ModelDownloadManager:
                     return {"subdir": clean_sub, "filename": clean_fname, "local_path": str(dst), "task": t.to_dict()}
 
         if src.is_dir():
+            total_bytes = sum(fp.stat().st_size for fp in src.rglob("*") if fp.is_file())
+        else:
+            total_bytes = src.stat().st_size
+
+        free_bytes = shutil.disk_usage(dst_base).free
+        safety_margin = 512 * 1024 * 1024
+        if total_bytes + safety_margin > free_bytes:
+            raise RuntimeError(
+                f"Colab 临时高速盘剩余空间不足：预热 {clean_fname} 需要 {total_bytes / (1024 ** 3):.2f} GB，"
+                f"当前仅剩 {free_bytes / (1024 ** 3):.2f} GB。"
+            )
+
+        resolved_url: Optional[str] = None
+        if source_url and source_url.strip():
+            cleaned_explicit = normalize_download_url(source_url.strip())
+            if not cleaned_explicit.startswith(("http://", "https://")):
+                raise ValueError("请输入有效的 HuggingFace HTTP/HTTPS 下载链接")
+            self._record_model_source(clean_sub, clean_fname, cleaned_explicit)
+            resolved_url = cleaned_explicit
+        else:
+            resolved_url = self.resolve_huggingface_url(clean_sub, clean_fname, src)
+
+        if not resolved_url and not allow_gdrive_fallback:
+            raise LookupError(
+                f"HF_URL_NOT_FOUND:未能在 HuggingFace 自动匹配到与 {clean_fname} 同名同体积的直链，请手动粘贴一次 HuggingFace 链接（将永久记忆）或选择从云盘回退拷贝"
+            )
+
+        if resolved_url:
+            task = DownloadTask(
+                url=resolved_url,
+                subdir=clean_sub,
+                filename=clean_fname,
+                target_location="local",
+                title=f"⚡ HF极速预热: {clean_fname}",
+            )
+            task.engine = "HF极速预热"
+            task.dest_path = str(dst)
+            task.total_text = self._format_bytes(total_bytes)
+            task.status = "queued"
+
+            with self._lock:
+                self._tasks[task.id] = task
+                self._task_order.insert(0, task.id)
+
+            def _hf_prewarm_worker() -> None:
+                staging_root = (COMFY_DIR / "models" / ".hf_prewarm_staging" / task.id).resolve()
+                staging_root.mkdir(parents=True, exist_ok=True)
+                with self._semaphore:
+                    if task._cancel_flag:
+                        shutil.rmtree(staging_root, ignore_errors=True)
+                        task.status = "cancelled"
+                        return
+                    task.status = "downloading"
+                    try:
+                        hf_repo = parse_hf_repo_tree_url(resolved_url)
+                        aria2_bin = shutil.which("aria2c")
+                        if hf_repo:
+                            owner, repo, branch = hf_repo
+                            parsed = urllib.parse.urlsplit(resolved_url)
+                            host = f"{parsed.scheme}://{parsed.netloc}"
+                            stage_dir = staging_root / clean_fname
+                            stage_dir.mkdir(parents=True, exist_ok=True)
+                            tree_api = f"{host}/api/models/{owner}/{repo}/tree/{branch}?recursive=true"
+                            with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+                                resp = client.get(tree_api, headers=download_headers(tree_api))
+                                if resp.status_code != 200:
+                                    raise RuntimeError(f"读取 HuggingFace 仓库失败 (HTTP {resp.status_code})")
+                                entries = [
+                                    e
+                                    for e in resp.json()
+                                    if isinstance(e, dict)
+                                    and e.get("type") == "file"
+                                    and not str(e.get("path", "")).startswith(".git")
+                                ]
+                            if not entries:
+                                raise RuntimeError("HuggingFace 仓库中未找到可下载文件")
+                            t_files = len(entries)
+                            for idx, entry in enumerate(entries, start=1):
+                                if task._cancel_flag:
+                                    break
+                                rpath = str(entry["path"]).lstrip("/")
+                                f_url = f"{host}/{owner}/{repo}/resolve/{branch}/{urllib.parse.quote(rpath)}"
+                                t_file = (stage_dir / rpath).resolve()
+                                if not str(t_file).startswith(str(stage_dir.resolve())):
+                                    continue
+                                t_file.parent.mkdir(parents=True, exist_ok=True)
+                                task.downloaded_text = f"文件 {idx}/{t_files}"
+                                task.total_text = rpath
+                                hdrs = download_headers(f_url)
+                                if aria2_bin and safe_for_aria2(hdrs):
+                                    self._download_with_aria2(aria2_bin, task, f_url, hdrs, t_file.parent, t_file.name)
+                                else:
+                                    self._download_with_httpx(task, f_url, hdrs, t_file)
+                                task.progress = round(idx / t_files * 100.0, 1)
+
+                            if task._cancel_flag:
+                                shutil.rmtree(staging_root, ignore_errors=True)
+                                task.status = "cancelled"
+                                return
+
+                            if dst.is_symlink():
+                                dst.unlink()
+                            elif dst.exists():
+                                shutil.rmtree(dst, ignore_errors=True)
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(stage_dir), str(dst))
+                        else:
+                            final_url, hdrs, _ = self._prepare_authenticated_download(
+                                resolved_url, Path(clean_fname).name
+                            )
+                            stage_file = staging_root / Path(clean_fname).name
+                            if aria2_bin and safe_for_aria2(hdrs):
+                                self._download_with_aria2(
+                                    aria2_bin, task, final_url, hdrs, staging_root, stage_file.name
+                                )
+                            else:
+                                self._download_with_httpx(task, final_url, hdrs, stage_file)
+
+                            if task._cancel_flag:
+                                shutil.rmtree(staging_root, ignore_errors=True)
+                                task.status = "cancelled"
+                                return
+                            if not stage_file.exists():
+                                raise RuntimeError("HuggingFace 下载未生成目标文件")
+
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            if dst.is_symlink():
+                                dst.unlink()
+                            stage_file.replace(dst)
+
+                        shutil.rmtree(staging_root, ignore_errors=True)
+                        task.progress = 100.0
+                        task.status = "completed"
+                        task.speed_text = "HF极速已就绪"
+                        task.eta_text = "0s"
+                        task.finished_at = time.time()
+                    except Exception as exc:
+                        shutil.rmtree(staging_root, ignore_errors=True)
+                        task.status = "cancelled" if task._cancel_flag else "error"
+                        if not task._cancel_flag:
+                            task.error = f"HF 直拉预热失败: {exc}"
+                        task.finished_at = time.time()
+
+            threading.Thread(target=_hf_prewarm_worker, daemon=True).start()
+            return {
+                "subdir": clean_sub,
+                "filename": clean_fname,
+                "local_path": str(dst),
+                "source": "huggingface",
+                "resolved_url": resolved_url,
+                "task": task.to_dict(),
+            }
+
+        # Optional fallback for private un-uploaded local models not hosted on HuggingFace
+        if src.is_dir():
             file_pairs: List[Tuple[Path, Path]] = [
                 (fp, dst / fp.relative_to(src)) for fp in sorted(src.rglob("*")) if fp.is_file()
             ]
         else:
             file_pairs = [(src, dst)]
 
-        total_bytes = sum(fp.stat().st_size for fp, _ in file_pairs)
-        needed_bytes = sum(
-            fp.stat().st_size
-            for fp, dp in file_pairs
-            if dp.is_symlink() or not (dp.exists() and dp.is_file() and dp.stat().st_size == fp.stat().st_size)
-        )
-        free_bytes = shutil.disk_usage(dst_base).free
-        safety_margin = 512 * 1024 * 1024  # keep 512MB breathing room on Colab temp SSD
-        if needed_bytes + safety_margin > free_bytes:
-            raise RuntimeError(
-                f"Colab 临时高速盘剩余空间不足：预热 {clean_fname} 需要 {needed_bytes / (1024 ** 3):.2f} GB，"
-                f"当前仅剩 {free_bytes / (1024 ** 3):.2f} GB。"
-            )
-
         task = DownloadTask(
             url=f"gdrive://{clean_sub}/{clean_fname}",
             subdir=clean_sub,
             filename=clean_fname,
             target_location="local",
-            title=f"⚡ 预热至高速盘: {clean_fname}",
+            title=f"⚡ 云盘回退预热: {clean_fname}",
         )
         task.engine = "高速盘预热"
         task.dest_path = str(dst)
@@ -520,7 +872,7 @@ class ModelDownloadManager:
             copied = 0
             last_tick = time.time()
             bytes_since_tick = 0
-            chunk_size = 8 * 1024 * 1024  # 8MB sequential reads maximize Google Drive FUSE throughput
+            chunk_size = 8 * 1024 * 1024
             current_part: Optional[Path] = None
             try:
                 if dst.is_symlink() and src.is_dir():
@@ -593,7 +945,14 @@ class ModelDownloadManager:
                 task.finished_at = time.time()
 
         threading.Thread(target=_prewarm_worker, daemon=True).start()
-        return {"subdir": clean_sub, "filename": clean_fname, "local_path": str(dst), "task": task.to_dict()}
+        return {
+            "subdir": clean_sub,
+            "filename": clean_fname,
+            "local_path": str(dst),
+            "source": "gdrive_fallback",
+            "resolved_url": None,
+            "task": task.to_dict(),
+        }
 
     def cache_all_gdrive_models_to_local(self) -> Dict[str, Any]:
         if not settings_manager.gdrive_available:
@@ -602,10 +961,23 @@ class ModelDownloadManager:
         local_keys = {(m["subdir"], m["filename"]) for m in items if m["location"] == "local"}
         gdrive_only = [m for m in items if m["location"] == "gdrive" and (m["subdir"], m["filename"]) not in local_keys]
         queued: List[Dict[str, Any]] = []
+        hf_count = 0
+        fallback_count = 0
         for m in gdrive_only:
-            res = self.cache_gdrive_model_to_local(m["subdir"], m["filename"])
+            res = self.cache_gdrive_model_to_local(
+                m["subdir"], m["filename"], allow_gdrive_fallback=True
+            )
+            if res.get("source") == "huggingface":
+                hf_count += 1
+            else:
+                fallback_count += 1
             queued.append(res["task"])
-        return {"queued_count": len(queued), "tasks": queued}
+        return {
+            "queued_count": len(queued),
+            "hf_count": hf_count,
+            "fallback_count": fallback_count,
+            "tasks": queued,
+        }
 
     def enqueue(
         self,
@@ -748,6 +1120,7 @@ class ModelDownloadManager:
                 task.speed_text = "已完成"
                 task.eta_text = "0s"
                 task.finished_at = time.time()
+                self._record_model_source(task.subdir, task.filename or Path(task.dest_path or "").name, task.url)
                 if task.target_location == "gdrive":
                     storage_manager.sync_gdrive_models_symlinks()
             except Exception as exc:

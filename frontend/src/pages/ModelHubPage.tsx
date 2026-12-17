@@ -259,27 +259,65 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
     }
   };
 
-  const handleCacheToLocal = async (m: InstalledModel) => {
+  const handleCacheToLocal = async (
+    m: InstalledModel,
+    explicitUrl?: string,
+    allowFallback = false
+  ) => {
     try {
-      await apiFetch('/api/models/cache-to-local', {
-        method: 'POST',
-        body: JSON.stringify({ subdir: m.subdir, filename: m.filename }),
-      });
-      notify(`已启动后台高速盘预热：${m.filename}，缓存完成后 ComfyUI 加载将提速至本地 NVMe 极速！`);
+      const res = await apiFetch<{ source?: string; resolved_url?: string }>(
+        '/api/models/cache-to-local',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            subdir: m.subdir,
+            filename: m.filename,
+            source_url: explicitUrl,
+            allow_gdrive_fallback: allowFallback,
+          }),
+        }
+      );
+      if (res.source === 'huggingface') {
+        notify(
+          `已匹配 HuggingFace 官方源，正在用 16 线程直拉 ${m.filename} 至本地高速盘 (~300-500MB/s)！`
+        );
+      } else {
+        notify(`已启动云盘回退顺序预热：${m.filename}`);
+      }
       onRefreshOverview();
     } catch (err: any) {
-      notify(err.message, 'error');
+      const msg = String(err?.message || '');
+      if (msg.includes('HF_URL_NOT_FOUND')) {
+        const input = window.prompt(
+          `未能自动在 HuggingFace 搜索到与「${m.filename}」同名同体积的公开直链。\n\n` +
+            `• 请粘贴它的 HuggingFace 下载直链（系统将永久记忆到云盘，今后一键直拉）；\n` +
+            `• 若这是未上传 HF 的私人本地模型，直接留空点「确定」将从云盘回退预热：`,
+          ''
+        );
+        if (input === null) return;
+        if (input.trim()) {
+          await handleCacheToLocal(m, input.trim(), false);
+        } else {
+          await handleCacheToLocal(m, undefined, true);
+        }
+        return;
+      }
+      notify(msg, 'error');
     }
   };
 
   const handleCacheAllGdriveToLocal = async () => {
     try {
-      const res = await apiFetch<{ queued_count: number }>('/api/models/cache-all-to-local', {
+      const res = await apiFetch<{
+        queued_count: number;
+        hf_count?: number;
+        fallback_count?: number;
+      }>('/api/models/cache-all-to-local', {
         method: 'POST',
       });
       notify(
         res.queued_count > 0
-          ? `已将 ${res.queued_count} 个云盘模型加入后台高速盘预热队列！`
+          ? `已启动 ${res.queued_count} 个模型极速预热（其中 ${res.hf_count ?? res.queued_count} 个已匹配 HuggingFace 16 线程直拉）！`
           : '所有云盘模型均已预热在本地高速盘中'
       );
       onRefreshOverview();
@@ -709,7 +747,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
               当前可用模型资产 ({installed.length})
             </h3>
             <span className="text-xs text-zinc-400">
-              云盘模型点击「⚡ 预热高速盘」可在后台提前缓存至本地 NVMe SSD，实现数秒极速加载
+              云盘模型点击「⚡ HF极速预热」将自动匹配并从 HuggingFace 16 线程直拉至本地高速盘 (~300-500MB/s)
             </span>
           </div>
           {installed.some(
@@ -725,7 +763,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
               className="studio-btn-secondary text-xs py-1.5 border-amber-500/30 text-amber-300"
             >
               <Zap className="w-3.5 h-3.5 text-amber-400" />
-              <span>一键预热全部云盘模型至高速盘</span>
+              <span>一键从 HF 极速预热全部云盘模型</span>
             </button>
           )}
         </div>
@@ -794,7 +832,7 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
                         );
                         const isPrewarming = liveTasks.some(
                           (t) =>
-                            t.engine === '高速盘预热' &&
+                            (t.engine === 'HF极速预热' || t.engine === '高速盘预热') &&
                             t.subdir === m.subdir &&
                             t.filename === cleanName &&
                             (t.status === 'downloading' || t.status === 'queued')
@@ -813,10 +851,10 @@ export const ModelHubPage: React.FC<ModelHubPageProps> = ({
                             disabled={isPrewarming}
                             onClick={() => handleCacheToLocal(m)}
                             className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 disabled:opacity-50"
-                            title="后台顺序预读缓存至 Colab 本地 NVMe SSD，首次生图加载提速 10~30 倍"
+                            title="自动匹配 HuggingFace 官方源并通过 16 线程 aria2c 直拉至本地 NVMe SSD (~300-500MB/s)"
                           >
                             <Zap className="w-3.5 h-3.5" />
-                            <span>{isPrewarming ? '高速盘预热中...' : '预热高速盘'}</span>
+                            <span>{isPrewarming ? 'HF直拉预热中...' : 'HF极速预热'}</span>
                           </button>
                         );
                       })()}
