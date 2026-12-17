@@ -6,6 +6,7 @@ import {
   RefreshCw,
   RotateCw,
   AlertCircle,
+  Zap,
 } from 'lucide-react';
 import { ComfyStatus, TunnelsState } from '../types';
 import { apiFetch } from '../services/api';
@@ -25,14 +26,37 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
 }) => {
   const [iframeKey, setIframeKey] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [channelPref, setChannelPref] = useState<'auto' | 'public' | 'colab'>('auto');
 
-  const isLocalBrowser =
-    window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+  const host = window.location.hostname;
+  const isLocalBrowser = host === '127.0.0.1' || host === 'localhost';
+  const isColabProxyBrowser =
+    host.endsWith('.colab.dev') || host.endsWith('.googleusercontent.com');
 
-  const targetUrl =
-    tunnels?.comfy?.colab_proxy_url ||
-    (isLocalBrowser ? tunnels?.local_comfy_url : null) ||
-    tunnels?.comfy?.public_url;
+  const colabUrl = tunnels?.comfy?.colab_proxy_url || null;
+  const publicUrl = tunnels?.comfy?.public_url || null;
+  const localUrl = isLocalBrowser ? tunnels?.local_comfy_url || null : null;
+
+  let targetUrl: string | null = null;
+  if (localUrl) {
+    targetUrl = localUrl;
+  } else if (channelPref === 'public') {
+    targetUrl = publicUrl;
+  } else if (channelPref === 'colab') {
+    targetUrl = colabUrl;
+  } else {
+    // Auto mode: match the exact channel the user used to open the Hub to avoid cross-site cookie blocks!
+    targetUrl = isColabProxyBrowser ? colabUrl || publicUrl : publicUrl || null;
+  }
+
+  const activeChannelType: 'local' | 'colab' | 'public' | null =
+    targetUrl === localUrl && localUrl
+      ? 'local'
+      : targetUrl === publicUrl && publicUrl
+      ? 'public'
+      : targetUrl === colabUrl && colabUrl
+      ? 'colab'
+      : null;
 
   const handleStart = async () => {
     setBusy(true);
@@ -50,14 +74,22 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
     }
   };
 
-  const handleStartComfyTunnel = async () => {
+  const handleStartComfyTunnel = async (
+    provider: 'auto' | 'localhost_run' = 'auto',
+    forceRestart = false
+  ) => {
     setBusy(true);
     try {
       await apiFetch('/api/tunnels/start', {
         method: 'POST',
-        body: JSON.stringify({ name: 'comfy' }),
+        body: JSON.stringify({ name: 'comfy', provider, force_restart: forceRestart }),
       });
-      notify('正在为原生 ComfyUI 开启独立 HTTPS 穿透域名...');
+      setChannelPref('public');
+      notify(
+        forceRestart
+          ? '正在为 ComfyUI 重新申请新穿透域名...'
+          : '正在为原生 ComfyUI 开启独立 HTTPS 穿透域名...'
+      );
       onRefreshOverview();
     } catch (err: any) {
       notify(err.message, 'error');
@@ -88,7 +120,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
         <h2 className="text-lg font-semibold text-white">原生 ComfyUI 节点画布尚未运行</h2>
         <p className="text-xs text-zinc-400 leading-relaxed">
           {comfy?.installed
-            ? '启动后优先使用 Colab 官方代理或本地连接。公网访问可在控制台单独开启。'
+            ? '启动后优先使用与你当前访问方式一致的直连或公网隧道通道。'
             : '当前实例尚未安装 ComfyUI，请先前往「控制台」执行一键部署。'}
         </p>
         {comfy?.installed && (
@@ -108,27 +140,50 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
 
   if (!targetUrl) {
     return (
-      <div className="studio-card p-12 text-center max-w-xl mx-auto mt-12 space-y-4">
+      <div className="studio-card p-10 text-center max-w-xl mx-auto mt-10 space-y-4">
         <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400 mx-auto">
           <Globe className="w-6 h-6" />
         </div>
-        <h2 className="text-lg font-semibold text-white">需要开启 ComfyUI 专属 Cloudflare 隧道</h2>
+        <h2 className="text-lg font-semibold text-white">选择原生 ComfyUI 画布连接线路</h2>
         <p className="text-xs text-zinc-400 leading-relaxed">
-          当前没有可用的直连地址。开启公网隧道后，访问者需要在画布页面单独输入管理台 PIN。
+          你当前正通过公网穿透链接访问管理台。为避免浏览器拦截跨站 Colab Cookie 导致工作流列表打不开，推荐开启画布专属公网隧道（首次进入输入同一 PIN 即可）。
         </p>
-        <button
-          type="button"
-          disabled={busy || tunnels?.comfy?.status === 'starting'}
-          onClick={handleStartComfyTunnel}
-          className="studio-btn-primary"
-        >
-          <Globe className="w-4 h-4" />
-          <span>
-            {tunnels?.comfy?.status === 'starting'
-              ? '正在申请 Cloudflare 隧道域名...'
-              : '开启 ComfyUI 专属穿透隧道'}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+          <button
+            type="button"
+            disabled={busy || tunnels?.comfy?.status === 'starting'}
+            onClick={() => handleStartComfyTunnel('auto', false)}
+            className="studio-btn-primary"
+          >
+            <Globe className="w-4 h-4" />
+            <span>
+              {tunnels?.comfy?.status === 'starting'
+                ? '正在申请 Cloudflare 穿透域名...'
+                : '开启画布公网隧道 (Cloudflare)'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || tunnels?.comfy?.status === 'starting'}
+            onClick={() => handleStartComfyTunnel('localhost_run', true)}
+            className="studio-btn-secondary"
+          >
+            <Globe className="w-4 h-4 text-amber-400" />
+            <span>使用 SSH 备选线路开启</span>
+          </button>
+
+          {colabUrl && (
+            <button
+              type="button"
+              onClick={() => setChannelPref('colab')}
+              className="studio-btn-secondary border-emerald-500/30 text-emerald-300"
+            >
+              <Zap className="w-4 h-4" />
+              <span>使用 Colab 官方代理通道</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -136,16 +191,78 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   return (
     <div className="flex flex-col h-[calc(100vh-118px)] studio-card overflow-hidden">
       <div className="px-4 py-2 bg-[#0d1018] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="w-2 h-2 rounded-full bg-emerald-400" />
-          <span className="font-medium text-zinc-200">原生 ComfyUI 节点工作区</span>
-          <span className="font-mono text-zinc-500 hidden sm:inline">({targetUrl})</span>
+          <span className="font-medium text-zinc-200">原生 ComfyUI 画布</span>
+
+          {!localUrl && (
+            <div className="inline-flex rounded-lg bg-black/40 p-0.5 border border-white/[0.08]">
+              {colabUrl && (
+                <button
+                  type="button"
+                  onClick={() => setChannelPref('colab')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] transition-colors ${
+                    activeChannelType === 'colab'
+                      ? 'bg-emerald-600/80 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Colab直连
+                </button>
+              )}
+              {publicUrl ? (
+                <button
+                  type="button"
+                  onClick={() => setChannelPref('public')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] transition-colors ${
+                    activeChannelType === 'public'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  公网隧道 ({tunnels?.comfy?.provider === 'localhost_run' ? 'SSH' : 'CF'})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || tunnels?.comfy?.status === 'starting'}
+                  onClick={() => handleStartComfyTunnel('auto', false)}
+                  className="px-2 py-0.5 rounded-md text-[11px] text-indigo-300 hover:text-white"
+                >
+                  {tunnels?.comfy?.status === 'starting' ? '申请隧道中...' : '+ 开启公网隧道'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {activeChannelType === 'public' && (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleStartComfyTunnel('auto', true)}
+                className="text-[11px] text-indigo-300 hover:text-indigo-200 underline"
+                title="当前隧道加载慢或打不开时，一键更换新的公网域名"
+              >
+                换新域名
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleStartComfyTunnel('localhost_run', true)}
+                className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                title="切换为 SSH (localhost.run) 穿透线路"
+              >
+                切SSH线路
+              </button>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="hidden lg:inline-flex items-center gap-1 text-[11px] text-zinc-500 mr-2">
+          <span className="hidden xl:inline-flex items-center gap-1 text-[11px] text-zinc-500 mr-1">
             <AlertCircle className="w-3.5 h-3.5" />
-            嵌入登录受限时，可在新标签页打开
+            若浏览器拦截内嵌 Cookie，请点右侧新标签页打开
           </span>
           <button
             type="button"

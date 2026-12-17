@@ -1,6 +1,7 @@
 """PIN-protected loopback gateway for the dedicated public ComfyUI hostname."""
 
 import asyncio
+import urllib.parse
 from contextlib import asynccontextmanager
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
@@ -52,8 +53,24 @@ def _headers(headers):
         key: value
         for key, value in headers.items()
         if key.lower() not in EXCLUDED
-        and not key.lower().startswith(("sec-websocket-", "access-control-", "x-forwarded-"))
+        and not key.lower().startswith(("sec-websocket-", "sec-fetch-", "access-control-", "x-forwarded-"))
     }
+
+
+def _normalize_comfy_raw_path(raw_path: str) -> str:
+    """Re-encode inner slashes in /api/userdata/<file> when an edge proxy decoded %2F into /."""
+    for prefix in ("/api/userdata/", "/userdata/"):
+        if raw_path.startswith(prefix):
+            tail = raw_path[len(prefix) :]
+            if "/" in tail:
+                if "/move/" in tail:
+                    src_part, dst_part = tail.split("/move/", 1)
+                    enc_src = urllib.parse.quote(urllib.parse.unquote(src_part), safe="")
+                    enc_dst = urllib.parse.quote(urllib.parse.unquote(dst_part), safe="")
+                    return f"{prefix}{enc_src}/move/{enc_dst}"
+                enc_tail = urllib.parse.quote(urllib.parse.unquote(tail), safe="")
+                return f"{prefix}{enc_tail}"
+    return raw_path
 
 
 def _login_form(message: str, status: int = 401) -> web.Response:
@@ -120,19 +137,20 @@ async def _proxy(request: web.Request, client: ClientSession, port: int) -> web.
         raise web.HTTPUnauthorized()
 
     # Build only a path/query against a fixed loopback authority.
+    norm_raw_path = _normalize_comfy_raw_path(request.rel_url.raw_path)
     target = URL.build(
         scheme="http",
         host="127.0.0.1",
         port=port,
         encoded=True,
-        path=request.rel_url.raw_path,
+        path=norm_raw_path,
         query_string=request.rel_url.raw_query_string,
     )
     headers = _headers(request.headers)
     try:
         if websocket:
-            async with client.ws_connect(target, headers=headers, max_msg_size=0) as upstream:
-                downstream = web.WebSocketResponse(max_msg_size=0)
+            async with client.ws_connect(target, headers=headers, max_msg_size=0, heartbeat=25.0) as upstream:
+                downstream = web.WebSocketResponse(max_msg_size=0, heartbeat=25.0)
                 await downstream.prepare(request)
                 pumps = [
                     asyncio.create_task(_relay(a, b, token))
@@ -152,7 +170,17 @@ async def _proxy(request: web.Request, client: ClientSession, port: int) -> web.
             request.method, target, headers=headers, data=body, allow_redirects=False
         ) as result:
             response = web.StreamResponse(status=result.status, headers=_headers(result.headers))
-            response.headers["Cache-Control"] = "private, no-store"
+            is_static_bundle = (
+                request.method in ("GET", "HEAD")
+                and result.status == 200
+                and (
+                    norm_raw_path.startswith(("/assets/", "/extensions/", "/scripts/", "/lib/"))
+                    or norm_raw_path.lower().endswith((".js", ".mjs", ".css", ".woff2", ".woff", ".ttf", ".svg"))
+                )
+            )
+            response.headers["Cache-Control"] = (
+                "private, max-age=3600" if is_static_bundle else "private, no-store"
+            )
             if result.content_length is not None:
                 response.content_length = result.content_length
             await response.prepare(request)

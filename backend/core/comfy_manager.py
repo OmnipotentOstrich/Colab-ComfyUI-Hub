@@ -13,6 +13,7 @@ import httpx
 import psutil
 
 from backend.core.auth import auth_manager
+from backend.core.comfy_compat_node import ensure_comfy_compat_node
 from backend.core.config import COMFY_DIR, COMFY_HOST, COMFY_PORT, settings_manager
 from backend.core.hardware import recommend_comfy_flags
 from backend.core.storage import storage_manager
@@ -174,6 +175,7 @@ class ComfyProcessManager:
             COMFY_HOST,
             "--port",
             str(COMFY_PORT),
+            "--enable-compress-response-body",
         ]
 
         # Hybrid Storage output directory & zero-copy extra_model_paths.yaml
@@ -341,6 +343,7 @@ class ComfyProcessManager:
                         )
 
                 storage_manager.ensure_directories()
+                ensure_comfy_compat_node(COMFY_DIR)
 
                 # Auto-restore user's saved Git & locally uploaded custom_nodes from Google Drive
                 if settings_manager.gdrive_available and settings_manager.get_all().get("enable_gdrive_nodes", True):
@@ -397,6 +400,7 @@ class ComfyProcessManager:
                 time.sleep(0.5)
 
             storage_manager.ensure_directories()
+            ensure_comfy_compat_node(COMFY_DIR)
             args = self.build_launch_args()
             cmd = [sys.executable, "main.py", *args]
             self._active_cmd = args

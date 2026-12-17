@@ -38,6 +38,9 @@ class TunnelProcess:
         self.started_at: Optional[float] = None
         self.recent_logs: Deque[str] = collections.deque(maxlen=25)
         self._generation: int = 0
+        self._edge_registered: bool = False
+        self._desired_running: bool = False
+        self._heal_attempts: int = 0
         self._lock = threading.RLock()
 
     def to_dict(self) -> Dict[str, Any]:
@@ -133,7 +136,7 @@ class DualTunnelManager:
         if self.tunnels["comfy"].local_port in (0, COMFY_PORT):
             raise ValueError("画布鉴权服务尚未就绪，无法开启公网隧道")
 
-    def start_tunnel(self, name: str, provider: str = "auto") -> Dict[str, Any]:
+    def start_tunnel(self, name: str, provider: str = "auto", force_restart: bool = False) -> Dict[str, Any]:
         """
         provider: 'auto' (Cloudflare HTTP/2 IPv4 first, auto-fallback to localhost.run SSH after 14s or on 429 error)
                   | 'cloudflare'
@@ -146,13 +149,20 @@ class DualTunnelManager:
         with tunnel._lock:
             if name == "comfy":
                 self.require_comfy_gateway()
-            if tunnel.process is not None and tunnel.process.poll() is None and tunnel.status in ("starting", "running"):
+            if (
+                not force_restart
+                and tunnel.process is not None
+                and tunnel.process.poll() is None
+                and tunnel.status in ("starting", "running")
+            ):
                 if provider == "auto" or provider == tunnel.provider:
                     return tunnel.to_dict()
-                self._terminate_proc(tunnel.process)
+            self._terminate_proc(tunnel.process)
 
             tunnel._generation += 1
             gen = tunnel._generation
+            tunnel._desired_running = True
+            tunnel._edge_registered = False
             tunnel.recent_logs.clear()
             tunnel.public_url = None
             tunnel.error = None
@@ -194,6 +204,8 @@ class DualTunnelManager:
             "http2",
             "--edge-ip-version",
             "4",
+            "--grace-period",
+            "5s",
             "--no-autoupdate",
         ]
         proc = subprocess.Popen(
@@ -204,6 +216,7 @@ class DualTunnelManager:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=(os.name != "nt"),
         )
         tunnel.process = proc
         threading.Thread(
@@ -233,9 +246,13 @@ class DualTunnelManager:
             "-o",
             "BatchMode=yes",
             "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
             "ConnectTimeout=10",
             "-o",
-            "ServerAliveInterval=30",
+            "ServerAliveInterval=20",
+            "-o",
+            "ServerAliveCountMax=3",
             "-R",
             f"80:127.0.0.1:{tunnel.local_port}",
             "nokey@localhost.run",
@@ -248,6 +265,7 @@ class DualTunnelManager:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=(os.name != "nt"),
         )
         tunnel.process = proc
         threading.Thread(
@@ -257,15 +275,20 @@ class DualTunnelManager:
         ).start()
 
     def _fallback_watchdog(self, tunnel: TunnelProcess, cf_proc: subprocess.Popen, gen: int) -> None:
-        """If Cloudflare Quick Tunnel stalls >14s (e.g. edge timeout/rate-limit), auto-switch to localhost.run SSH."""
-        time.sleep(14.0)
+        """If Cloudflare Quick Tunnel fails to obtain & register an active edge tunnel within 15s, auto-switch to SSH."""
+        time.sleep(15.0)
         ssh_bin = shutil.which("ssh")
         if not ssh_bin or os.name == "nt":
             return
         with tunnel._lock:
-            if tunnel._generation != gen or tunnel.public_url or tunnel.status == "stopped":
+            if (
+                tunnel._generation != gen
+                or (tunnel.public_url and tunnel._edge_registered)
+                or tunnel.status == "stopped"
+            ):
                 return
-            tunnel.recent_logs.append("[auto-fallback] Cloudflare 隧道超过 14s 未分配域名，自动切换至 localhost.run SSH 穿透...")
+            tunnel.recent_logs.append("[auto-fallback] Cloudflare 边缘连接未在 15s 内就绪，自动切换至 localhost.run SSH 穿透...")
+            tunnel.public_url = None
             self._terminate_proc(cf_proc)
             self._spawn_localhost_run(tunnel, ssh_bin, gen)
         self._persist_status()
@@ -281,6 +304,20 @@ class DualTunnelManager:
         RUNTIME_STATE_DIR.mkdir(parents=True, exist_ok=True)
         log_path = RUNTIME_STATE_DIR / f"tunnel_{tunnel.name}.log"
         hit_rate_limit = False
+        edge_dial_failed = False
+        pending_cf_url: Optional[str] = None
+        had_active_url = False
+
+        def _publish_url(url_val: str) -> None:
+            nonlocal had_active_url
+            with tunnel._lock:
+                if tunnel._generation == gen:
+                    tunnel.public_url = url_val
+                    tunnel.status = "running"
+                    tunnel.error = None
+                    tunnel._edge_registered = True
+                    had_active_url = True
+            self._persist_status()
 
         try:
             with log_path.open("a", encoding="utf-8", errors="replace") as lf:
@@ -296,18 +333,39 @@ class DualTunnelManager:
                             return
                         tunnel.recent_logs.append(line)
 
-                    if "429 Too Many Requests" in line or "unmarshal quick Tunnel" in line or "error code: 1015" in line:
+                    low = line.lower()
+                    if "429 too many requests" in low or "unmarshal quick tunnel" in low or "error code: 1015" in low:
                         hit_rate_limit = True
+                    if "failed to dial to edge" in low or "unable to establish connection" in low or "dial tcp" in low and "i/o timeout" in low:
+                        edge_dial_failed = True
+
+                    if "registered tunnel connection" in low or ("connection" in low and "registered" in low and "unregistered" not in low):
+                        with tunnel._lock:
+                            if tunnel._generation == gen:
+                                tunnel._edge_registered = True
+                        if pending_cf_url:
+                            _publish_url(pending_cf_url)
 
                     match = PUBLIC_TUNNEL_URL_REGEX.search(line)
                     if match:
                         url = match.group(0)
-                        with tunnel._lock:
-                            if tunnel._generation == gen:
-                                tunnel.public_url = url
-                                tunnel.status = "running"
-                                tunnel.error = None
-                        self._persist_status()
+                        if tunnel.provider != "cloudflare":
+                            _publish_url(url)
+                        else:
+                            pending_cf_url = url
+                            with tunnel._lock:
+                                already_reg = tunnel._edge_registered
+                            if already_reg:
+                                _publish_url(url)
+                            else:
+                                # Also schedule a 3.5s grace check in case cloudflared log verbosity hides INF registration line
+                                def _grace_publish(expected_url: str = url) -> None:
+                                    if proc.poll() is None and not hit_rate_limit and not edge_dial_failed:
+                                        with tunnel._lock:
+                                            if tunnel._generation == gen and not tunnel.public_url:
+                                                _publish_url(expected_url)
+
+                                threading.Timer(3.5, _grace_publish).start()
         except Exception as exc:
             with tunnel._lock:
                 if tunnel._generation == gen:
@@ -315,15 +373,30 @@ class DualTunnelManager:
         finally:
             rc = proc.poll()
             switched = False
+            should_auto_heal = False
             with tunnel._lock:
                 if tunnel._generation == gen and tunnel.process is proc:
-                    # If Cloudflare exited immediately due to 429 rate-limit on shared Colab IP, auto-fallback to SSH tunnel!
                     ssh_bin = shutil.which("ssh")
-                    if allow_fallback and not tunnel.public_url and ssh_bin and os.name != "nt":
+                    if allow_fallback and not had_active_url and ssh_bin and os.name != "nt":
                         reason = "Cloudflare 共享 IP 触发限流 (429)" if hit_rate_limit else f"cloudflared 退出 (code={rc})"
                         tunnel.recent_logs.append(f"[auto-fallback] {reason}，正在自动切换至 localhost.run SSH 隧道...")
                         self._spawn_localhost_run(tunnel, ssh_bin, gen)
                         switched = True
+                    elif had_active_url and tunnel._desired_running and os.name != "nt":
+                        uptime = time.time() - (tunnel.started_at or time.time())
+                        if uptime > 45.0:
+                            tunnel._heal_attempts = 0
+                        if tunnel._heal_attempts < 6:
+                            tunnel._heal_attempts += 1
+                            tunnel.status = "starting"
+                            tunnel.public_url = None
+                            tunnel.error = "检测到公网隧道连接中断，正在自动重连并分配新域名..."
+                            tunnel.recent_logs.append(f"[auto-heal] 隧道异常断开 (code={rc})，2s 后自动重连 (#{tunnel._heal_attempts})...")
+                            should_auto_heal = True
+                        else:
+                            tunnel.status = "error"
+                            tunnel.public_url = None
+                            tunnel.error = f"公网隧道多次重连失败 (code={rc})，请点击「换新链接」或改用 SSH / Colab 直连通道"
                     else:
                         if tunnel.status != "stopped":
                             tunnel.status = "stopped" if rc == 0 else "error"
@@ -333,10 +406,18 @@ class DualTunnelManager:
                                 last_hint = tunnel.recent_logs[-1] if tunnel.recent_logs else ""
                                 tunnel.error = f"隧道进程退出 (code={rc}) {last_hint[:120]}"
                         tunnel.public_url = None
-            if not switched:
-                self._persist_status()
-            else:
-                self._persist_status()
+            self._persist_status()
+            if should_auto_heal:
+                def _heal() -> None:
+                    try:
+                        with tunnel._lock:
+                            if not tunnel._desired_running or tunnel._generation != gen:
+                                return
+                        self.start_tunnel(tunnel.name, provider="auto", force_restart=True)
+                    except Exception:
+                        pass
+
+                threading.Timer(2.0, _heal).start()
 
     def stop_tunnel(self, name: str) -> Dict[str, Any]:
         if name not in self.tunnels:
@@ -344,6 +425,8 @@ class DualTunnelManager:
         tunnel = self.tunnels[name]
         with tunnel._lock:
             tunnel._generation += 1
+            tunnel._desired_running = False
+            tunnel._edge_registered = False
             tunnel.status = "stopped"
             tunnel.public_url = None
             tunnel.error = None

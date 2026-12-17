@@ -322,10 +322,26 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status, 401)
         self.assertEqual(self.calls, [])
         await self.login()
-        res = await self.client.post(self.base + "/api/upload?q=demo", headers=self.headers, data=b"x" * 8192)
+        res = await self.client.post(
+            self.base + "/api/upload?q=demo",
+            headers={**self.headers, "Sec-Fetch-Site": "cross-site"},
+            data=b"x" * 8192,
+        )
         self.assertEqual(await res.read(), b"x" * 8192)
         self.assertEqual(self.calls[-1].query_string, "q=demo")
         self.assertNotIn("Cookie", self.calls[-1].headers)
+        self.assertNotIn("Sec-Fetch-Site", self.calls[-1].headers)
+
+        # Proxy-decoded workflow path (/api/userdata/workflows/sub/demo.json) must re-encode %2F upstream
+        wf_res = await self.client.get(
+            self.base + "/api/userdata/workflows/sub/demo.json", headers=self.headers
+        )
+        self.assertEqual(wf_res.status, 200)
+        self.assertEqual(self.calls[-1].raw_path, "/api/userdata/workflows%2Fsub%2Fdemo.json")
+
+        import ast
+        from backend.core.comfy_compat_node import COMPAT_INIT_PY
+        ast.parse(COMPAT_INIT_PY)
         async with self.client.ws_connect(self.base + "/ws", headers=self.headers) as ws:
             await ws.send_bytes(b"preview")
             self.assertEqual(await ws.receive_bytes(timeout=3), b"preview")

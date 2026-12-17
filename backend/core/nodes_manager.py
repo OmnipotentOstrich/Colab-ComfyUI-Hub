@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from backend.core.comfy_manager import comfy_manager
 from backend.core.config import COMFY_DIR, PRESETS_DIR, settings_manager
 
-IGNORED_ENTRIES = {"__pycache__", "example_node.py.example", "websocket_image_save.py"}
+IGNORED_ENTRIES = {"__pycache__", "example_node.py.example", "websocket_image_save.py", "colab_hub_compat"}
 IGNORED_UPLOAD_PARTS = {"__pycache__", ".git", ".venv", "venv", "node_modules", "__MACOSX"}
 SOURCE_META_FILE = ".colab_hub_source.json"
 

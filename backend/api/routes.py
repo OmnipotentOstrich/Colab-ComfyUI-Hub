@@ -76,8 +76,9 @@ class ComfyStartRequest(BaseModel):
 
 
 class TunnelActionRequest(BaseModel):
-    name: str  # hub | comfy
+    name: str  # hub | comfy | qwen
     provider: str = "auto"  # auto | cloudflare | localhost_run
+    force_restart: bool = False
 
 
 class DownloadEnqueueRequest(BaseModel):
@@ -372,7 +373,12 @@ def restart_comfy() -> Dict[str, Any]:
 @api_router.post("/tunnels/start")
 def start_tunnel(body: TunnelActionRequest) -> Dict[str, Any]:
     try:
-        return {"ok": True, "tunnel": tunnel_manager.start_tunnel(body.name, provider=body.provider)}
+        return {
+            "ok": True,
+            "tunnel": tunnel_manager.start_tunnel(
+                body.name, provider=body.provider, force_restart=body.force_restart
+            ),
+        }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

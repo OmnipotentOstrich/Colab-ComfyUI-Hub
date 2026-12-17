@@ -153,15 +153,22 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const handleTunnelAction = async (
     name: 'hub' | 'comfy',
     action: 'start' | 'stop',
-    provider: 'auto' | 'cloudflare' | 'localhost_run' = 'auto'
+    provider: 'auto' | 'cloudflare' | 'localhost_run' = 'auto',
+    forceRestart = false
   ) => {
     setBusy(true);
     try {
       await apiFetch(`/api/tunnels/${action}`, {
         method: 'POST',
-        body: JSON.stringify(action === 'start' ? { name, provider } : { name }),
+        body: JSON.stringify(
+          action === 'start' ? { name, provider, force_restart: forceRestart } : { name }
+        ),
       });
-      notify(`${name === 'hub' ? '管理台' : 'ComfyUI'} 穿透隧道已${action === 'start' ? '请求启动' : '停止'}`);
+      notify(
+        `${name === 'hub' ? '管理台' : 'ComfyUI'} 穿透隧道已${
+          forceRestart ? '重新申请新域名' : action === 'start' ? '请求启动' : '停止'
+        }`
+      );
       onRefreshOverview();
     } catch (err: any) {
       notify(err.message, 'error');
@@ -425,8 +432,28 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     {info?.status === 'running' || info?.status === 'starting' ? (
                       <div className="flex items-center gap-2">
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
-                          {info.provider === 'localhost_run' ? 'SSH 备选' : 'Cloudflare'}
+                          {info.provider === 'localhost_run' ? 'SSH 线路' : 'Cloudflare'}
                         </span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleTunnelAction(key, 'start', 'auto', true)}
+                          className="text-[11px] text-indigo-300 hover:text-indigo-200"
+                          title="若当前随机域名打不开或被网络阻断，一键重新分配新穿透域名"
+                        >
+                          换新链接
+                        </button>
+                        {info.provider !== 'localhost_run' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleTunnelAction(key, 'start', 'localhost_run', true)}
+                            className="text-[11px] text-amber-300 hover:text-amber-200"
+                            title="切换为 SSH (localhost.run) 独立穿透线路"
+                          >
+                            切SSH
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={busy}

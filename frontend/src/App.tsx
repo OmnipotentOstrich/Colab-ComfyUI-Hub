@@ -42,6 +42,7 @@ export const App: React.FC = () => {
   const [authenticated, setAuthenticated] = useState(false);
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [workspaceVisited, setWorkspaceVisited] = useState(false);
   const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null);
   const [comfy, setComfy] = useState<ComfyStatus | null>(null);
   const [qwen, setQwen] = useState<QwenState | null>(null);
@@ -100,6 +101,12 @@ export const App: React.FC = () => {
       // handled by 401 handler if unauthorized
     }
   }, []);
+
+  useEffect(() => {
+    if (activeTab === 'workspace') {
+      setWorkspaceVisited(true);
+    }
+  }, [activeTab]);
 
   useEffect(() => {
     registerUnauthorizedHandler(() => {
@@ -358,13 +365,15 @@ export const App: React.FC = () => {
           {activeTab === 'nodes' && (
             <NodesPage logs={logs} onClearLogs={handleClearLogs} notify={notify} />
           )}
-          {activeTab === 'workspace' && (
-            <WorkspacePage
-              comfy={comfy}
-              tunnels={tunnels}
-              onRefreshOverview={fetchOverview}
-              notify={notify}
-            />
+          {(workspaceVisited || activeTab === 'workspace') && (
+            <div className={activeTab === 'workspace' ? 'block' : 'hidden'}>
+              <WorkspacePage
+                comfy={comfy}
+                tunnels={tunnels}
+                onRefreshOverview={fetchOverview}
+                notify={notify}
+              />
+            </div>
           )}
           {activeTab === 'gallery' && (
             <GalleryPage onRefreshOverview={fetchOverview} notify={notify} />
